@@ -27,6 +27,7 @@ import signal
 import socket
 import tempfile
 import threading
+import types
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -558,12 +559,14 @@ class ChildEnvTests(unittest.TestCase):
 
     def test_windows_variables_pass_and_api_keys_and_proxies_do_not(self) -> None:
         # Upper-case, as os.environ has them on Windows (SystemRoot, Path, Temp, ...).
+        # Since the 2026-12 audit also PATHEXT, COMSPEC (programs found and run the Windows way), APPDATA and
+        # LOCALAPPDATA (where programs keep their data), and CUDA_VISIBLE_DEVICES (the GPU of the llama-servers).
         needed = {"SYSTEMROOT": r"C:\Windows", "USERPROFILE": r"C:\Users\me",
                   "TEMP": r"C:\Users\me\AppData\Local\Temp", "TMP": r"C:\Users\me\AppData\Local\Temp",
-                  "PATH": r"C:\Windows\system32;C:\Program Files\nodejs"}
-        not_needed = {"WINDIR": r"C:\Windows", "APPDATA": r"C:\Users\me\AppData\Roaming",
-                      "LOCALAPPDATA": r"C:\Users\me\AppData\Local", "HOMEDRIVE": "C:", "HOMEPATH": r"\Users\me",
-                      "PATHEXT": ".COM;.EXE;.BAT;.CMD", "COMSPEC": r"C:\Windows\system32\cmd.exe",
+                  "PATH": r"C:\Windows\system32;C:\Program Files\nodejs", "APPDATA": r"C:\Users\me\AppData\Roaming",
+                  "LOCALAPPDATA": r"C:\Users\me\AppData\Local", "PATHEXT": ".COM;.EXE;.BAT;.CMD",
+                  "COMSPEC": r"C:\Windows\system32\cmd.exe", "CUDA_VISIBLE_DEVICES": "0"}
+        not_needed = {"WINDIR": r"C:\Windows", "HOMEDRIVE": "C:", "HOMEPATH": r"\Users\me",
                       "PROGRAMDATA": r"C:\ProgramData", "USERNAME": "me"}
         secrets = {"OPENAI_API_KEY": "sk-test", "ANTHROPIC_API_KEY": "sk-ant-test", "HTTPS_PROXY": "http://proxy:3128",
                    "HTTP_PROXY": "http://proxy:3128", "ALL_PROXY": "socks5://proxy:1080", "NO_PROXY": "*"}
@@ -574,7 +577,9 @@ class ChildEnvTests(unittest.TestCase):
         kept = {"PATH": "/usr/local/bin:/usr/bin:/bin", "HOME": "/home/me", "USER": "me", "LOGNAME": "me",
                 "LANG": "ja_JP.UTF-8", "LC_ALL": "ja_JP.UTF-8", "LC_CTYPE": "UTF-8", "TMPDIR": "/var/folders/xy/T/",
                 "TZ": "Asia/Tokyo", "SHELL": "/bin/zsh", "TSUZUKI_NODE": "/opt/node/bin/node",
-                "NODE_OPTIONS": "--max-old-space-size=4096"}
+                "NODE_OPTIONS": "--max-old-space-size=4096",
+                # A llama.cpp build that finds its libraries through these (the CI sets LD_LIBRARY_PATH for one).
+                "LD_LIBRARY_PATH": "/opt/llama/lib", "DYLD_LIBRARY_PATH": "/opt/llama/lib"}
         dropped = {"OPENAI_API_KEY": "sk-test", "HTTPS_PROXY": "http://proxy:3128", "https_proxy": "http://proxy:3128",
                    "no_proxy": "*", "AWS_SECRET_ACCESS_KEY": "secret", "PYTHONPATH": "/elsewhere"}
         node = "/opt/node/bin/node"
@@ -584,7 +589,29 @@ class ChildEnvTests(unittest.TestCase):
         self.assertEqual(self.child_env({}, node=node)["PATH"], node_dir + os.pathsep + "/usr/bin:/bin")
 
 
+class DetachTests(unittest.TestCase):
+    def test_the_sidecar_leaves_hermes_console_and_process_group(self) -> None:
+        self.assertEqual(em._detached(), {"start_new_session": True} if os.name != "nt" else em._detached())
+        with mock.patch.object(em.os, "name", "nt"):
+            flags = em._detached()["creationflags"]
+        # CREATE_NEW_PROCESS_GROUP | DETACHED_PROCESS | CREATE_NO_WINDOW (start_new_session does nothing on Windows).
+        self.assertEqual(flags & 0x200, 0x200)
+        self.assertEqual(flags & 0x8, 0x8)
+        self.assertEqual(flags & 0x8000000, 0x8000000)
+
+
 class PrefetchTests(SidecarTestCase):
+    def test_a_queued_recall_that_failed_is_not_sent_again_by_the_turn(self) -> None:
+        """2026-12 audit: the in-flight recall failed; the turn answers at once instead of a second, synchronous recall."""
+        self.sidecar.recall_error = (500, {"error": "boom"})
+        provider = self.make("s1")
+        provider.queue_prefetch("failing", session_id="s1")
+        self.assertTrue(_wait_until(lambda: all(p.done.is_set() for p in provider._cache.values())))
+        started = time.monotonic()
+        self.assertEqual(provider.prefetch("failing", session_id="s1"), "")
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(len(self.sidecar.calls("/v1/memory/recall")), 1, "not sent a second time")
+
     def test_queue_prefetch_result_is_consumed_by_prefetch(self) -> None:
         provider = self.make("s1")
         provider.queue_prefetch("hello", session_id="s1")
@@ -799,6 +826,27 @@ class SyncTurnTests(SidecarTestCase):
 
 
 class ForgetSettingTests(SidecarTestCase):
+    @unittest.skipUnless(__import__("importlib.util").util.find_spec("yaml"), "PyYAML not importable")
+    def test_each_profile_reads_its_own_setting_first(self) -> None:
+        """2026-12 audit: a gateway serving several profiles; the active config says forget: true, this profile false."""
+        profile = self.home / "profiles" / "work"
+        profile.mkdir(parents=True)
+        (profile / "config.yaml").write_text("memory:\n  provider: tsuzuki\n  tsuzuki:\n    forget: false\n")
+        active = types.ModuleType("hermes_cli.config")
+        active.load_config_readonly = lambda: {"memory": {"tsuzuki": {"forget": True}}}
+        package = types.ModuleType("hermes_cli")
+        package.config = active
+        with mock.patch.dict(sys.modules, {"hermes_cli": package, "hermes_cli.config": active}):
+            self.assertEqual(em._profile_settings(str(profile)), {"forget": False})
+            self.assertEqual(em._profile_settings(), {"forget": True}, "no profile given: the active config")
+            self.assertEqual(em._profile_settings(str(self.home / "profiles" / "missing")), {"forget": True})
+            provider = em.TsuzukiProvider()
+            self.providers.append(provider)
+            provider._forget_enabled = True  # read earlier for another profile
+            self.write_config(self.sidecar.port, profile)
+            provider.initialize("s1", hermes_home=str(profile), platform="cli")
+            self.assertEqual([t["name"] for t in provider.get_tool_schemas()], ["tsuzuki_search"])
+
     def test_forget_is_off_by_default(self) -> None:
         provider = em.TsuzukiProvider()
         self.providers.append(provider)
@@ -959,6 +1007,15 @@ class ToolTests(SidecarTestCase):
         down = json.loads(provider.handle_tool_call("tsuzuki_forget", {"all": True}))
         self.assertIn("unavailable", down["error"])
 
+    def test_all_is_sent_only_when_it_is_true(self) -> None:
+        """2026-12 audit: "all": false (or a string) never becomes a scope that deletes everything."""
+        provider = self.make("s1")
+        for bad in ({"all": False}, {"all": "yes"}, {"all": 1}, {"all": "true"}):
+            self.assertIn("exactly one", json.loads(provider.handle_tool_call("tsuzuki_forget", bad))["error"], bad)
+        self.assertEqual(self.sidecar.calls("/v1/memory/forget"), [])
+        self.assertIn("result", json.loads(provider.handle_tool_call("tsuzuki_forget", {"session": "x", "all": False})))
+        self.assertEqual(self.sidecar.calls("/v1/memory/forget"), [{"session": "x"}])
+
     def test_forget_without_a_session(self) -> None:
         provider = self.make("")
         self.assertIn("no current session", json.loads(
@@ -980,7 +1037,10 @@ class HermesRuntimeTests(SidecarTestCase):
 
         manager = MemoryManager()
         provider = em.TsuzukiProvider()
-        provider._forget_enabled = True  # as with memory.tsuzuki.forget: true
+        # As with memory.tsuzuki.forget: true in the profile (initialize() reads it again for its profile).
+        settings = mock.patch.object(em, "_profile_settings", lambda home=None: {"forget": True})
+        settings.start()
+        self.addCleanup(settings.stop)
         self.providers.append(provider)
         manager.add_provider(provider)
         self.assertTrue(manager.has_tool("tsuzuki_search"))

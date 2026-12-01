@@ -2,7 +2,7 @@
 // "where will you use the memory?", the login-start files for macOS, Linux and Windows, the test report, and the
 // CHANGELOG sections shown by --update.
 import { spawnSync } from 'node:child_process'
-import { existsSync, readFileSync, realpathSync } from 'node:fs'
+import { copyFileSync, createWriteStream, existsSync, readdirSync, readFileSync, realpathSync, rmSync, statSync } from 'node:fs'
 import { arch, cpus, homedir, platform, release, totalmem, userInfo, version as osVersion } from 'node:os'
 import { delimiter, join, posix, win32 } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -40,11 +40,20 @@ const vbs = s => `"${String(s).replace(/"/g, '""')}"`
 
 export const LAUNCH_LABEL = 'io.github.inko9191.tsuzuki'
 
+/** `--autostart`, `--autostart=on` or `--autostart=off`: 'on' or 'off'; null for anything else (an error, not 'on'). */
+export function parseAutostart(value) {
+  if (value === undefined || value === true || value === 'on') return 'on'
+  if (value === 'off') return 'off'
+  return null
+}
+
 /**
  * What starts the memory server at login on this OS: the file to write (and its text), and the commands that turn it
- * on and off. The server logs with its own --log, so no shell redirection is needed anywhere.
+ * on and off. The server logs with its own --log, so no shell redirection is needed anywhere. On Linux the unit goes
+ * where systemd looks for it: under $XDG_CONFIG_HOME (an absolute path) when set, else ~/.config.
  */
-export function autostartPlan({ os = platform(), node, serverJs, config, log, home = homedir(), appData = process.env.APPDATA, uid = process.getuid?.() }) {
+export function autostartPlan({ os = platform(), node, serverJs, config, log, home = homedir(), appData = process.env.APPDATA,
+  uid = process.getuid?.(), xdgConfigHome = process.env.XDG_CONFIG_HOME }) {
   const args = [node, serverJs, '--config', config, '--log', log]
   // The target OS's own path rules (the plan is also built, and tested, on another OS).
   if (os === 'darwin') {
@@ -78,7 +87,8 @@ ${args.map(a => `    <string>${xml(a)}</string>`).join('\n')}
     // non-ASCII folder names (C:\Users\<Japanese name>).
     return { kind: 'startup', path, content, encoding: 'utf16le', on: [['wscript.exe', [path]]], off: [] }
   }
-  const path = posix.join(home, '.config', 'systemd', 'user', 'tsuzuki.service')
+  const configHome = xdgConfigHome && posix.isAbsolute(xdgConfigHome) ? xdgConfigHome : posix.join(home, '.config')
+  const path = posix.join(configHome, 'systemd', 'user', 'tsuzuki.service')
   const content = `[Unit]
 Description=tsuzuki memory server
 After=network.target
@@ -91,9 +101,179 @@ RestartSec=5
 [Install]
 WantedBy=default.target
 `
+  // `restart`, not `enable --now`: a server already running (an older version, an older unit) is replaced too.
   return { kind: 'systemd', path, content,
-    on: [['systemctl', ['--user', 'daemon-reload']], ['systemctl', ['--user', 'enable', '--now', 'tsuzuki.service']]],
+    on: [['systemctl', ['--user', 'daemon-reload']], ['systemctl', ['--user', 'enable', 'tsuzuki.service']],
+      ['systemctl', ['--user', 'restart', 'tsuzuki.service']]],
     off: [['systemctl', ['--user', 'disable', '--now', 'tsuzuki.service'], true]] }
+}
+
+// -- running things ---------------------------------------------------------------------------------------------
+
+/**
+ * `env` with the folder of this node first on PATH, under the key the environment already uses (`Path` on Windows),
+ * so the commands the setup runs (npx, pnpm, and the node they start) are this node, not an older one found first.
+ */
+export function withNodeOnPath(env, execPath = process.execPath, sep = delimiter) {
+  const out = { ...env }
+  const key = Object.keys(out).find(k => k.toUpperCase() === 'PATH') ?? 'PATH'
+  const dir = (sep === ';' ? win32 : posix).dirname(execPath)
+  out[key] = out[key] ? `${dir}${sep}${out[key]}` : dir
+  return out
+}
+
+/**
+ * Asks `test` up to `tries` times, `intervalMs` apart, until it is true: 'ok'. 'exited' as soon as `exited()` says the
+ * process being waited for has ended (not after all the tries), 'timeout' after the last. A test that throws counts as
+ * not yet.
+ */
+export async function pollUntil(test, { tries, intervalMs = 1000, exited = () => false }) {
+  for (let i = 0; i < tries; i++) {
+    if (exited()) return 'exited'
+    try { if (await test()) return 'ok' } catch { /* not up yet */ }
+    if (exited()) return 'exited'
+    if (i < tries - 1) await new Promise(r => setTimeout(r, intervalMs))
+  }
+  return 'timeout'
+}
+
+// -- downloads --------------------------------------------------------------------------------------------------
+
+/** A download that stopped; the `.part` file is kept when `resumable`, so the next run continues it. */
+export class DownloadError extends Error {
+  constructor(message, { status, resumable = true, cause } = {}) {
+    super(message, cause ? { cause } : undefined)
+    this.status = status
+    this.resumable = resumable
+  }
+}
+
+/**
+ * Downloads `url` into `part` until it holds `size` bytes, continuing a `part` left by an earlier run (HTTP Range).
+ * - A 206 answer must start where `part` ends and be of the whole file's size (`Content-Range`); another range, or a
+ *   416 (the file changed, or the range is wrong), starts over from the beginning.
+ * - An answer that ends before `size` bytes (a connection closed early) keeps `part` and throws a resumable error:
+ *   before, the short file failed the checksum and was deleted, and the next run started from nothing.
+ * - Write errors (disk full, permissions) are seen at once, also while waiting for the file to take more, and the file
+ *   is always closed. No data for `stallMs` stops it (resumable).
+ */
+export async function fetchToPart({ url, part, size, stallMs = 60_000, onProgress = () => {}, fetchImpl = fetch }) {
+  let have = existsSync(part) ? statSync(part).size : 0
+  if (have > size) { rmSync(part, { force: true }); have = 0 }
+  if (have === size) return { got: size }
+  for (let attempt = 0; ; attempt++) {
+    if (attempt > 1) throw new DownloadError(`${url}: the server does not send the file from where it stopped`)
+    const controller = new AbortController()
+    const stalled = () => controller.abort(new DownloadError(`no data for ${Math.round(stallMs / 1000)} s`))
+    let stall = setTimeout(stalled, stallMs)
+    let out = null
+    let failed = null
+    try {
+      let response
+      try {
+        response = await fetchImpl(url, { headers: have ? { Range: `bytes=${have}-` } : {}, redirect: 'follow', signal: controller.signal })
+      } catch (error) {
+        throw controller.signal.aborted ? controller.signal.reason : new DownloadError(error.cause?.code ?? error.message, { cause: error })
+      }
+      if (response.status === 416 && have) {
+        await response.body?.cancel()
+        rmSync(part, { force: true })
+        have = 0
+        continue  // from the beginning
+      }
+      if (!response.ok) {
+        await response.body?.cancel()
+        throw new DownloadError(`HTTP ${response.status}`, { status: response.status, resumable: false })
+      }
+      if (have && response.status === 206) {
+        const range = /^bytes (\d+)-(\d+)\/(\d+|\*)$/.exec(response.headers.get('content-range') ?? '')
+        if (!range || Number(range[1]) !== have || (range[3] !== '*' && Number(range[3]) !== size)) {
+          await response.body?.cancel()
+          rmSync(part, { force: true })
+          have = 0
+          continue  // not the bytes after ours: from the beginning
+        }
+      } else if (have) {
+        have = 0  // the whole file again (the server ignored the range)
+      }
+      out = createWriteStream(part, { flags: have ? 'a' : 'w' })
+      out.on('error', error => { failed ??= error })
+      let got = have
+      for await (const chunk of response.body) {
+        clearTimeout(stall)
+        stall = setTimeout(stalled, stallMs)
+        if (failed) throw failed
+        got += chunk.length
+        if (got > size) throw new DownloadError(`${url}: more than the ${size} bytes expected`, { resumable: false })
+        if (!out.write(chunk)) {
+          await new Promise((resolve, reject) => {
+            if (failed) return reject(failed)
+            const drained = () => { out.off('error', broke); resolve() }
+            const broke = error => { out.off('drain', drained); reject(error) }
+            out.once('drain', drained)
+            out.once('error', broke)
+          })
+        }
+        onProgress(got)
+      }
+      if (failed) throw failed
+      await new Promise((resolve, reject) => {
+        if (failed) return reject(failed)
+        out.once('error', reject)
+        out.end(resolve)
+      })
+      out = null
+      if (got < size) throw new DownloadError(`the connection closed after ${got} of ${size} bytes`)
+      return { got }
+    } catch (error) {
+      // What arrived stays in the .part for the next run: its buffered writes are finished, not dropped.
+      if (out && !failed) {
+        await new Promise(resolve => { out.once('error', resolve); out.end(resolve) })
+        out = null
+      }
+      if (error instanceof DownloadError) {
+        if (!error.resumable && error.status === undefined) rmSync(part, { force: true })
+        throw error
+      }
+      if (controller.signal.aborted && controller.signal.reason instanceof DownloadError) throw controller.signal.reason
+      throw new DownloadError(error.cause?.code ?? error.code ?? error.message, { cause: error })
+    } finally {
+      clearTimeout(stall)
+      out?.destroy()  // closes the file on every way out
+    }
+  }
+}
+
+// -- Hermes -----------------------------------------------------------------------------------------------------
+
+/**
+ * The Hermes profiles under `home` (the home itself is `default`, others are in profiles/) that have tsuzuki: the copy
+ * of the plugin the installer put there (`plugin`, or null) and the memory's config (`config`, or null).
+ */
+export function hermesInstalls(home) {
+  const dirs = [['default', home]]
+  const profiles = join(home, 'profiles')
+  try {
+    for (const name of readdirSync(profiles).sort()) dirs.push([name, join(profiles, name)])
+  } catch { /* no profiles */ }
+  return dirs.map(([name, dir]) => {
+    const plugin = join(dir, 'plugins', 'tsuzuki')
+    const config = join(dir, 'tsuzuki', 'config.json')
+    return { name, dir, plugin: existsSync(join(plugin, '__init__.py')) ? plugin : null, config: existsSync(config) ? config : null }
+  }).filter(p => p.plugin || p.config)
+}
+
+/** Copies the plugin's files from `source` over an installed copy; returns the files that changed. */
+export function refreshPlugin(source, target, files = ['__init__.py', 'plugin.yaml']) {
+  const changed = []
+  for (const f of files) {
+    const from = join(source, f), to = join(target, f)
+    if (!existsSync(from)) continue
+    if (existsSync(to) && readFileSync(to).equals(readFileSync(from))) continue
+    copyFileSync(from, to)
+    changed.push(to)
+  }
+  return changed
 }
 
 // -- the test report ------------------------------------------------------------------------------------------

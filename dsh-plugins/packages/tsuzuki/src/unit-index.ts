@@ -3,9 +3,9 @@
  *
  * Units are in the evaluated build order, which breaks score ties: p2 windows in capture order, then facts in segment
  * order. Each set's vectors live in one contiguous matrix that the units' `vector` fields view. `rank()` returns
- * exactly what `pipeline.rank` returns over the same units: every score is the same products summed in the same order
- * as `pipeline.dot`, and the best `POOL` of each set are kept with a bounded heap (ties by position, as the stable
- * sort in `pipeline.top`) instead of sorting every score.
+ * exactly what `pipeline.rank` returns over the units it may return: every score is the same products summed in the
+ * same order as `pipeline.dot`, and the best `POOL` of each set are kept with a bounded heap (ties by position, as the
+ * stable sort in `pipeline.top`) instead of sorting every score. With nothing excluded, those are all the units.
  */
 import * as p from './pipeline.ts'
 import type { StoredUnit } from './store.ts'
@@ -39,8 +39,11 @@ export class UnitRows {
     this.units.push(u)
   }
 
-  /** `pipeline.top` over every row: the best `n` as [row, score], highest score first, ties by row. */
-  top(query: Float32Array, n = p.POOL): p.Ranked {
+  /**
+   * `pipeline.top` over the rows `accept` takes (every row without it): the best `n` as [row, score], highest score
+   * first, ties by row. A row whose score is not a finite number (a vector with NaN in it) is never kept.
+   */
+  top(query: Float32Array, n = p.POOL, accept?: (u: StoredUnit) => boolean): p.Ranked {
     const rows = this.units.length, d = this.dims, m = this.data
     const keep = Math.min(n, rows)
     if (!keep) return []
@@ -53,8 +56,10 @@ export class UnitRows {
       hs[i] = hs[j]!; hr[i] = hr[j]!; hs[j] = s; hr[j] = r
     }
     for (let r = 0; r < rows; r++) {
+      if (accept && !accept(this.units[r]!)) continue
       let score = 0
       for (let k = 0, o = r * d; k < d; k++) score += m[o + k]! * query[k]!
+      if (!Number.isFinite(score)) continue
       if (size < keep) {
         hs[size] = score; hr[size] = r
         for (let j = size++; j > 0;) {
@@ -141,18 +146,23 @@ export class RankIndex {
   }
 
   /**
-   * `order`: `pipeline.rank(units(), vectors, query)`. `best`: the highest score, that is the cosine with the query
-   * (vectors are unit length), of a ranked unit that `counts`; -Infinity when there is none.
+   * `order`: `pipeline.rank` over the units `returnable` takes (all without it), as indices into `units()`. `best`: the
+   * highest score, that is the cosine with the query (vectors are unit length), of a unit it takes; -Infinity when
+   * there is none.
+   *
+   * Units that cannot be returned (every message they show is excluded or still in context) are left out of the pools,
+   * not ranked and dropped afterwards: in a long conversation they filled the `POOL` of 100 with its own messages, so
+   * earlier conversations were never reached, and `best` (the recall gate) came out -Infinity. Since every returnable
+   * unit is scored, `best` is the best of all of them, not of the pool.
    */
-  rank(query: Float32Array, counts: (u: StoredUnit) => boolean = () => true): { order: p.Ranked, best: number } {
+  rank(query: Float32Array, returnable?: (u: StoredUnit) => boolean): { order: p.Ranked, best: number } {
     const lists: p.Ranked[] = []
-    if (this.windows.units.length) lists.push(this.windows.top(query))
+    if (this.windows.units.length) lists.push(this.windows.top(query, p.POOL, returnable))
     const offset = this.windows.units.length
-    if (this.facts!.units.length) lists.push(this.facts!.top(query).map(([r, s]) => [r + offset, s] as [number, number]))
-    const units = this.units()
-    // Each list is sorted best first.
-    const best = Math.max(Number.NEGATIVE_INFINITY, ...lists.map(l => l.find(([i]) => counts(units[i]!))?.[1] ?? Number.NEGATIVE_INFINITY))
-    return { order: p.rrf(lists.length ? lists : [[]]), best }
+    if (this.facts!.units.length) lists.push(this.facts!.top(query, p.POOL, returnable).map(([r, s]) => [r + offset, s] as [number, number]))
+    // Each list is sorted best first and holds only units that may be returned.
+    const best = Math.max(Number.NEGATIVE_INFINITY, ...lists.map(l => l[0]?.[1] ?? Number.NEGATIVE_INFINITY))
+    return { order: p.rrf(lists.filter(l => l.length).length ? lists.filter(l => l.length) : [[]]), best }
   }
 
   /**

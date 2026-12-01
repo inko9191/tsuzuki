@@ -6,7 +6,7 @@
  *   node scripts/memory.mjs [--config <path>] [--lang en|ja] <command> ...
  */
 import { createInterface } from 'node:readline/promises'
-import { existsSync, writeFileSync } from 'node:fs'
+import { chmodSync, existsSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { httpSidecar, type Sidecar } from './mcp.ts'
@@ -41,6 +41,7 @@ const TEXT = {
 
 --config: the memory's config.json (default: ~/.tsuzuki/config.json; Hermes: <profile>/tsuzuki/config.json).`,
     noConfig: (p: string) => `${p} does not exist. Run "node scripts/setup.mjs" first, or give the config with --config.`,
+    configMissing: '--config needs the path of a config.json (e.g. --config ~/.tsuzuki/config.json); nothing was done.',
     notRunning: 'The memory server is not running (it starts when an app or this command needs it).',
     running: (pid: unknown) => `The memory server is running (pid ${String(pid)}).`,
     stats: (s: Record<string, number>) => `Stored: ${s.turns} messages, ${s.facts} facts; ${s.unindexed} not searchable yet.`,
@@ -82,6 +83,7 @@ const TEXT = {
 
 --config：記憶の config.json（既定：~/.tsuzuki/config.json。Hermes は <プロファイル>/tsuzuki/config.json）。`,
     noConfig: (p: string) => `${p} がありません。先に「node scripts/setup.mjs」を実行するか、--config で設定ファイルを指定してください。`,
+    configMissing: '--config には config.json のパスが要ります（例：--config ~/.tsuzuki/config.json）。何もしていません。',
     notRunning: '記憶のサーバーは動いていません（アプリかこのコマンドが必要としたときに起動します）。',
     running: (pid: unknown) => `記憶のサーバーは動いています（pid ${String(pid)}）。`,
     stats: (s: Record<string, number>) => `保存：発言 ${s.turns} 件、事実 ${s.facts} 件。まだ検索できないもの ${s.unindexed} 件。`,
@@ -171,8 +173,16 @@ export async function run(argv: readonly string[], options: { sidecar?: Sidecar,
   let yes = false
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i]!
-    if (a === '--config') configPath = argv[++i] ?? ''
-    else if (a.startsWith('--config=')) configPath = a.slice(9)
+    if (a === '--config' || a.startsWith('--config=')) {
+      // A --config without its path is an error, never the default memory: `forget --all --yes --config` (the path
+      // lost to a shell variable that was empty) would otherwise delete the memory in ~/.tsuzuki.
+      const value = a === '--config' ? argv[++i] : a.slice('--config='.length)
+      if (!value || (a === '--config' && value.startsWith('--'))) {
+        io.err(T.configMissing)
+        return 2
+      }
+      configPath = value
+    }
     else if (a === '--lang') i++
     else if (a.startsWith('--lang=')) continue
     else if (a === '--yes' || a === '-y') yes = true
@@ -252,6 +262,8 @@ export async function run(argv: readonly string[], options: { sidecar?: Sidecar,
         }
         if (rest[0]) {
           writeFileSync(rest[0], lines.join('\n') + (lines.length ? '\n' : ''), { mode: 0o600 })
+          // `mode` applies only to a new file: one that existed (perhaps readable by others) is made private too.
+          if (process.platform !== 'win32') chmodSync(rest[0], 0o600)
           io.err(T.exported(lines.length, rest[0]))
         } else {
           for (const line of lines) io.out(line)
@@ -266,12 +278,16 @@ export async function run(argv: readonly string[], options: { sidecar?: Sidecar,
         const total = conversations.reduce((n, c) => n + c.messages.length, 0)
         io.out(T.found(conversations.length, total, sources))
         let k = 0
+        const sessions: string[] = []
         for (const c of conversations) {
           const session = c.source === 'backup' ? c.id : `${c.source}-${c.id}`
           for (const batch of batches(c.messages)) await sidecar.post('/v1/memory/messages', { session, messages: batch })
-          await sidecar.post('/v1/memory/flush', { session })
+          sessions.push(session)
           if (++k % 25 === 0 || k === conversations.length) io.out(T.importing(k, conversations.length))
         }
+        // One flush once everything is stored, for these conversations only (each flush also starts the fact
+        // extraction: one per conversation started it thousands of times for a large export).
+        if (sessions.length) await sidecar.post('/v1/memory/flush', { sessions })
         io.out(T.imported(conversations.length))
         const h = await sidecar.health?.()
         if (h?.chat) io.out(T.factsLater(Math.max(1, Math.round(conversations.length * 4.2 / 60))))

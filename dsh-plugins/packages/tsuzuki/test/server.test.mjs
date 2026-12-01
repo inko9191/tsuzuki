@@ -642,3 +642,197 @@ test('/health: without the token only a proof that this server knows it (clients
     await emb.close()
   }
 })
+
+// -- 2026-12 audit: request decoding and parsing, managed servers, closing ----------------------------------------------
+
+/** Sends `head` (request line and headers, CRLF-terminated) over a raw socket; the status code of the answer. */
+async function rawStatus(port, head) {
+  const { connect } = await import('node:net')
+  return new Promise((resolve, reject) => {
+    const socket = connect(port, '127.0.0.1', () => socket.write(head))
+    let text = ''
+    socket.on('data', c => { text += c; const m = /^HTTP\/1\.1 (\d{3})/.exec(text); if (m) { socket.destroy(); resolve(Number(m[1])) } })
+    socket.on('error', reject)
+    socket.on('close', () => resolve(null))
+  })
+}
+
+test('a body whose multi-byte characters arrive split between chunks is stored as sent', async () => {
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const s = await start({ ...defaults(dir), port: 0, embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } })
+  try {
+    const text = '京都に引っ越しました。猫の名前はモチで、マグロが好きです。🐈'
+    const body = Buffer.from(JSON.stringify({ session: 'jp', messages: [{ role: 'user', text }] }))
+    // One byte per write, a pause between them: every character of three or four bytes is split across chunks.
+    const status = await new Promise((resolve, reject) => {
+      const req = request({ host: '127.0.0.1', port: s.port, method: 'POST', path: '/v1/memory/messages',
+        headers: { 'content-type': 'application/json', 'content-length': body.length } }, res => { res.resume(); res.on('end', () => resolve(res.statusCode)) })
+      req.on('error', reject)
+      req.flushHeaders()
+      ;(async () => {
+        for (let k = 0; k < body.length; k++) {
+          req.write(body.subarray(k, k + 1))
+          await new Promise(r => setTimeout(r, 1))
+        }
+        req.end()
+      })()
+    })
+    assert.equal(status, 200)
+    const stored = await post(s.port, '/v1/memory/session', { session: 'jp' })
+    assert.equal(stored.messages[0].text, text)
+    assert.ok(!stored.messages[0].text.includes('�'))
+  } finally {
+    await s.close()
+    await emb.close()
+  }
+})
+
+test('a request URL that cannot be parsed is answered (400 or 401) and the sidecar and proxy stay up', async () => {
+  const emb = await fakeEmbeddings()
+  const upstream = createServer((req, res) => { res.writeHead(200, { 'content-type': 'application/json' }); res.end('{"data":[]}') })
+  await new Promise(r => upstream.listen(0, '127.0.0.1', r))
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const base = defaults(dir)
+  for (const token of ['', 'tok']) {
+    const s = await start({ ...base, port: 0, token, embedding: { ...base.embedding, baseUrl: emb.url, autoPull: false },
+      proxy: { ...base.proxy, enabled: true, port: 0, upstream: `http://127.0.0.1:${upstream.address().port}/v1` } })
+    try {
+      const auth = token ? `Authorization: Bearer ${token}\r\n` : ''
+      for (const target of ['//', '//:99999/v1/models', '//[/health']) {
+        assert.equal(await rawStatus(s.port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\n${auth}\r\n`), 400, `sidecar ${target}`)
+        assert.equal(await rawStatus(s.port, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${s.port}\r\n\r\n`), token ? 401 : 400)
+        assert.equal(await rawStatus(s.proxyPort, `GET ${target} HTTP/1.1\r\nHost: 127.0.0.1:${s.proxyPort}\r\n${auth}\r\n`), 400, `proxy ${target}`)
+      }
+      const headers = token ? { authorization: `Bearer ${token}` } : {}
+      assert.equal((await fetch(`http://127.0.0.1:${s.port}/health`, { headers })).status, 200, 'the sidecar still answers')
+      assert.equal((await fetch(`http://127.0.0.1:${s.proxyPort}/v1/models`, { headers })).status, 200, 'the proxy still answers')
+    } finally {
+      await s.close()
+    }
+  }
+  await new Promise(r => upstream.close(r))
+  await emb.close()
+})
+
+test('messages that are not objects ([null], numbers, lists) are skipped, not a 500', async () => {
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const s = await start({ ...defaults(dir), port: 0, embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } })
+  try {
+    const r = await postRaw(s.port, '/v1/memory/messages', { session: 'a', messages: [null, 1, 'text', [], { role: 'user', text: 'I like tea.' }] })
+    assert.equal(r.status, 200)
+    assert.deepEqual(r.body, { stored: 1 })
+    assert.equal((await postRaw(s.port, '/v1/memory/messages', { session: { id: 'x' }, messages: [] })).status, 400, 'a session must be a string')
+    assert.equal((await health(s.port)).stats.turns, 1)
+  } finally {
+    await s.close()
+    await emb.close()
+  }
+})
+
+test('flush with sessions closes the segments of those conversations only', async () => {
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const s = await start({ ...defaults(dir), port: 0, embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } })
+  try {
+    for (const session of ['a', 'b', 'c']) await post(s.port, '/v1/memory/messages', { session, messages: [{ role: 'user', text: `In ${session}.` }] })
+    assert.deepEqual(await post(s.port, '/v1/memory/flush', { sessions: ['a', 'b', 7] }), { ok: true })
+    assert.equal((await health(s.port)).stats.segmentsPending, 2, 'a and b, not c')
+  } finally {
+    await s.close()
+    await emb.close()
+  }
+})
+
+test('/health?brief=1 tells that the server runs and which memory, without counting', async () => {
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const s = await start({ ...defaults(dir), port: 0, token: 'tok', embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } })
+  try {
+    const brief = await fetch(`http://127.0.0.1:${s.port}/health?brief=1`, { headers: { authorization: 'Bearer tok' } }).then(r => r.json())
+    assert.deepEqual(Object.keys(brief).sort(), ['dataDir', 'pid', 'status', 'version'])
+    assert.equal((await fetch(`http://127.0.0.1:${s.port}/health?brief=1`)).status, 401, 'still needs the token')
+  } finally {
+    await s.close()
+    await emb.close()
+  }
+})
+
+test('close() can be called twice (SIGTERM during a close); the second waits for the first', async () => {
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  const s = await start({ ...defaults(dir), port: 0, embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } })
+  await post(s.port, '/v1/memory/messages', { session: 'a', messages: [{ role: 'user', text: 'I like tea.' }] })
+  // A kept-alive connection must not hold the close.
+  const { Agent } = await import('node:http')
+  const agent = new Agent({ keepAlive: true })
+  await new Promise((resolve, reject) => request({ host: '127.0.0.1', port: s.port, path: '/health', agent }, res => { res.resume(); res.on('end', resolve) })
+    .on('error', reject).end())
+  const t = Date.now()
+  await Promise.all([s.close(), s.close()])
+  await s.close()
+  assert.ok(Date.now() - t < 2000, `closed in ${Date.now() - t} ms`)
+  agent.destroy()
+  await emb.close()
+})
+
+test('llama-server probe: a server that answers /health but not with llama-server\'s model list is another server', async () => {
+  const { LlamaServer } = await import('../lib/server.js')
+  const other = createServer((req, res) => {
+    if (req.url === '/health') { res.writeHead(200); return res.end('ok') }
+    res.writeHead(200, { 'content-type': 'text/html' }); res.end('<html>a web app</html>')
+  })
+  await new Promise(r => other.listen(0, '127.0.0.1', r))
+  const dir = mkdtempSync(join(tmpdir(), 'llama-'))
+  try {
+    const server = new LlamaServer({ model: join(dir, 'missing.gguf'), port: other.address().port }, 0, [], 'tsuzuki-chat', join(dir, 'log'))
+    // Before: the HTML read as "nothing answers", and a llama-server was started on the taken port.
+    await assert.rejects(server.ensure(), /used by another server/)
+  } finally {
+    await new Promise(r => other.close(r))
+  }
+})
+
+test('managed servers: a failed request makes the next ensure() ask again instead of trusting the last answer for 5 s', async () => {
+  const { LlamaServer, managedChat } = await import('../lib/server.js')
+  const dir = mkdtempSync(join(tmpdir(), 'llama-'))
+  const fake = createServer((req, res) => {
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.end(req.url === '/health' ? '{"status":"ok"}' : '{"data":[{"id":"tsuzuki-chat"}]}')
+  })
+  await new Promise(r => fake.listen(0, '127.0.0.1', r))
+  const server = new LlamaServer({ model: join(dir, 'missing.gguf'), port: fake.address().port }, 0, [], 'tsuzuki-chat', join(dir, 'log'))
+  await server.ensure()
+  fake.closeAllConnections()
+  await new Promise(r => fake.close(r))  // the server crashed
+  await server.ensure()  // trusted for 5 s
+  server.invalidate()
+  await assert.rejects(server.ensure(), /missing\.gguf does not exist/, 'asked again, found nothing, tried to start it')
+  await assert.rejects(server.ensure(undefined, true), /does not exist/)
+
+  // The chat model behind it: an unreachable server invalidates; other failures do not.
+  let invalidated = 0
+  const spy = { ensure: async () => {}, invalidate: () => { invalidated++ } }
+  const failing = error => managedChat({ baseUrl: 'http://127.0.0.1:1/v1', complete: async () => { throw error },
+    reachable: async () => true, busy: async () => false }, spy)
+  const options = { maxTokens: 1, schema: {}, name: 'x' }
+  await assert.rejects(failing(Object.assign(new Error('down'), { name: 'ChatUnavailableError' })).complete([], options), /down/)
+  assert.equal(invalidated, 1)
+  await assert.rejects(failing(new Error('HTTP 400')).complete([], options), /400/)
+  assert.equal(invalidated, 1)
+})
+
+test('tsuzuki-memory --log FILE: a start that fails writes its error to FILE', async () => {
+  const bin = fileURLToPath(new URL('../bin/tsuzuki-memory.mjs', import.meta.url))
+  const dir = mkdtempSync(join(tmpdir(), 'sidecar-'))
+  writeFileSync(join(dir, 'config.json'), '{ "port": 0, broken')
+  const logFile = join(dir, 'server.log')
+  const child = spawn(process.execPath, [bin, '--log', logFile, '--config', join(dir, 'config.json')], { stdio: ['ignore', 'pipe', 'pipe'] })
+  let err = ''
+  child.stderr.on('data', c => { err += c })
+  const code = await new Promise(r => child.once('exit', r))
+  assert.equal(code, 1)
+  assert.match(readFileSync(logFile, 'utf8'), /error SyntaxError: .*JSON/, 'the reason is in the log')
+  assert.equal(err, '', 'nothing went to the terminal instead')
+})

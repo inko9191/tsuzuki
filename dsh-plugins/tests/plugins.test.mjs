@@ -256,3 +256,139 @@ describe('tsuzuki engine provider in a Cordis context', () => {
     await s.close()
   })
 })
+
+// -- 2026-12 audit -------------------------------------------------------------------------------------------------
+
+describe('openai wire: answers that are not what they claim (2026-12 audit)', () => {
+  const call = (baseUrl, input = ['a', 'b']) => postOpenAIEmbeddings({ baseUrl, model: 'm', input, timeoutMs: 1000 })
+  it('refuses a repeated index (a missing vector), empty vectors, non-numbers and a null answer', async () => {
+    for (const [body, pattern] of [
+      [{ data: [{ index: 0, embedding: [1, 0] }, { index: 0, embedding: [0, 1] }] }, /index 0 appears twice/],
+      [{ data: [{ index: 0, embedding: [] }, { index: 1, embedding: [] }] }, /width mismatch/],
+      [{ data: [{ index: 0, embedding: [1, null] }, { index: 1, embedding: [0, 1] }] }, /malformed/],
+      [null, /expected 2 embeddings, got none/],
+    ]) {
+      const s = await stub((req, res) => json(res, 200, body))
+      try {
+        await assert.rejects(call(s.baseUrl), e => TextEmbeddingError.is(e) && e.kind === 'provider' && pattern.test(e.message), JSON.stringify(body))
+      } finally {
+        await s.close()
+      }
+    }
+  })
+  it('classifies a 502/503/504 page that is not JSON by its status; keeps Ollama\'s error text', async () => {
+    for (const [status, kind] of [[502, 'unavailable'], [503, 'unavailable'], [504, 'timeout']]) {
+      const s = await stub((req, res) => { res.writeHead(status, { 'Content-Type': 'text/html' }); res.end('<html>Bad Gateway</html>') })
+      try {
+        await assert.rejects(call(s.baseUrl), e => TextEmbeddingError.is(e) && e.kind === kind && e.details.status === status && /Bad Gateway/.test(e.message))
+      } finally {
+        await s.close()
+      }
+    }
+    const ollama = await stub((req, res) => json(res, 400, { error: 'model "embeddinggemma" not found, try pulling it first' }))
+    try {
+      await assert.rejects(call(ollama.baseUrl), e => e.kind === 'invalid-request' && /not found, try pulling it first/.test(e.message))
+    } finally {
+      await ollama.close()
+    }
+  })
+  it('a request whose input is not a list fails as invalid-request, not with a TypeError', async () => {
+    const s = await stub(echo(4))
+    const ctx = new Context()
+    const fiber = ctx.plugin(OpenAIProvider, { baseUrl: s.baseUrl, model: 'm', dimensions: 4 })
+    await settle()
+    const settled = []
+    ctx.on('text-embeddings/settled', e => settled.push(e))
+    try {
+      for (const input of [null, undefined, 42]) {
+        await assert.rejects(ctx.get('textEmbeddings').embed({ input }), e => TextEmbeddingError.is(e) && e.kind === 'invalid-request', String(input))
+      }
+      assert.deepEqual(settled.map(e => [e.inputs, e.error]), [[0, 'invalid-request'], [0, 'invalid-request'], [0, 'invalid-request']])
+    } finally {
+      await fiber.dispose()
+      await s.close()
+    }
+  })
+})
+
+describe('openai provider: sendDimensions false sends no dimensions field (2026-12 audit)', () => {
+  it('not at the native width either; the width of the answer is checked here instead', async () => {
+    const bodies = []
+    let width = 4
+    const s = await stub((req, res) => {
+      let b = ''; req.on('data', c => { b += c }); req.on('end', () => {
+        const q = JSON.parse(b)
+        bodies.push(q)
+        json(res, 200, { model: 'm', data: q.input.map((t, index) => ({ index, embedding: Array.from({ length: width }, (_, i) => i + 1) })) })
+      })
+    })
+    const ctx = new Context()
+    const fiber = ctx.plugin(OpenAIProvider, { baseUrl: s.baseUrl, model: 'm', dimensions: 4, allowedDimensions: [2] })
+    await settle()
+    try {
+      const service = ctx.get('textEmbeddings')
+      assert.equal((await service.embed({ input: ['a'] })).vectors[0].length, 4)
+      assert.equal((await service.embed({ input: ['a'], dimensions: 2 })).vectors[0].length, 2)
+      assert.ok(bodies.every(b => !('dimensions' in b)), JSON.stringify(bodies))
+      width = 3  // a server that answers with another width
+      await assert.rejects(service.embed({ input: ['a'] }), e => e.kind === 'provider' && /expected 4-dimensional vectors, got 3/.test(e.message))
+    } finally {
+      await fiber.dispose()
+      await s.close()
+    }
+  })
+})
+
+describe('daemon supervisor: aborts and timers (2026-12 audit)', () => {
+  it('a wait with a signal that has already aborted ends at once', async () => {
+    const sup = new DaemonSupervisor(new TestRuntime(), spec(nextPort++), quiet)
+    const t = Date.now()
+    await assert.rejects(sup.waitReady(10_000, AbortSignal.abort()), /aborted/)
+    assert.ok(Date.now() - t < 500)
+  })
+  it('stop() during the start clears the startup limit (no "did not report ready" after the stop)', async () => {
+    const runtime = new TestRuntime()
+    const sup = new DaemonSupervisor(runtime, { ...spec(nextPort++), env: { FAKE_MODE: 'silent' }, startupTimeoutMs: 300 }, quiet)
+    const started = sup.start().catch(e => e)
+    await settle(100)
+    await sup.stop()
+    assert.match(String((await started).message), /stopped/)
+    await settle(400)
+    assert.doesNotMatch(String(sup.lastError ?? ''), /did not report ready/)
+  })
+})
+
+describe('tsuzuki engine provider: nothing is started after the plugin was unloaded (2026-12 audit)', () => {
+  it('a takeover that finds the port free after dispose starts no daemon', async () => {
+    const engineRoot = fileURLToPath(new URL('../..', import.meta.url)).replace(/\/$/, '')
+    const modelDir = mkdtempSync(join(tmpdir(), 'tsuzuki-model-'))
+    writeFileSync(join(modelDir, 'config_sentence_transformers.json'), JSON.stringify({ prompts: { query: 'q: ', document: 'd: ' } }))
+    let healthChecks = 0
+    // Shares this "daemon" at first; then it breaks every connection: /health slowly (the takeover's probe), the rest at once.
+    const s = await stub((req, res) => {
+      if (req.url === '/health' && healthChecks++ === 0) return json(res, 200, { status: 'ready', model: 'embeddinggemma-2' })
+      if (req.url === '/health') return setTimeout(() => req.socket.destroy(), 300)
+      req.socket.destroy()
+    })
+    const port = Number(new URL(s.baseUrl).port)
+    const runtime = new TestRuntime()
+    const ctx = new Context()
+    ctx.provide('subprocess', runtime)
+    const fiber = ctx.plugin(TsuzukiProvider, { engineRoot, port, modelDir, python: process.execPath, healthIntervalMs: 1000 })
+    let service
+    for (let i = 0; i < 100 && !(service = ctx.get('textEmbeddings')); i++) await settle(20)
+    try {
+      const pending = service.embed({ input: ['a'], task: 'query' }).catch(e => e)
+      await settle(100)
+      await fiber.dispose()  // unloaded while the takeover asks the port
+      const error = await pending
+      assert.equal(error.kind, 'unavailable')
+      await settle(100)
+      assert.equal(runtime.spawned.length, 0, 'no daemon was started for a plugin that is gone')
+    } finally {
+      for (const child of runtime.spawned) try { child.kill() } catch {}
+      await s.close()
+      rmSync(modelDir, { recursive: true, force: true })
+    }
+  })
+})

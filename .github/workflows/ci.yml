@@ -41,13 +41,15 @@ jobs:
           repository: NousResearch/hermes-agent
           ref: 40cc180823d182826536416de2fc27be44b4ac57
           path: hermes-agent
-      - name: Hermes provider and installer tests
+      - name: Hermes installer tests
+        # On Windows too: config.yaml files with CRLF line endings and Windows paths are installed there.
+        run: python -I -B integrations/hermes/tests/test_install.py
+      - name: Hermes provider tests
         if: runner.os != 'Windows'  # the tests fake processes with POSIX shell scripts
         env:
           HERMES_AGENT_ROOT: ${{ github.workspace }}/hermes-agent
         run: |
           python -I -B integrations/hermes/tests/test_tsuzuki.py
-          python -I -B integrations/hermes/tests/test_install.py
           python -I -B integrations/hermes/tests/test_real_sidecar.py
 
   setup:

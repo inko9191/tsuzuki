@@ -225,7 +225,9 @@ export function apply(ctx: Context, config: Config): void {
   let ready: Promise<void> = Promise.resolve()
   let closed = false
   const embedder = new ServiceEmbedder(ctx, config.embedding)
-  const memory = new Memory(store, embedder, config.facts.enabled ? chat : null, {
+  // The chat model serves the rerank (recall.rerank, tool.rerank) as well as the facts: it is given with facts off too
+  // (before, facts.enabled: false turned the rerank off without a word). Facts are drained only when they are on.
+  const memory = new Memory(store, embedder, chat, {
     segmentTokens: config.facts.segmentTokens, segmentIdleMinutes: config.facts.segmentIdleMinutes,
     messageTokens: config.embedding.messageTokens, budgetTokens: config.recall.budgetTokens, updateLinks: config.facts.updateLinks, redactSecrets: config.capture.redactSecrets,
     queryTimeoutMs: config.embedding.queryTimeoutMs, rerankTimeoutMs: config.llm.rerankTimeoutMs,

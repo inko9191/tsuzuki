@@ -157,27 +157,41 @@ def _read_plugin_yaml(path: Path) -> dict[str, str]:
     return out
 
 
+def _detached() -> dict[str, Any]:
+    """Popen arguments that keep the sidecar running after Hermes exits, with no console window. POSIX: a session of
+    its own. Windows: ``start_new_session`` does nothing there, and the child stayed in Hermes' console and process
+    group (closing the console, or Ctrl+C in it, ended the memory too)."""
+    if os.name == "nt":
+        flags = (getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200) | getattr(subprocess, "DETACHED_PROCESS", 0x8)
+                 | getattr(subprocess, "CREATE_NO_WINDOW", 0x8000000))
+        return {"creationflags": flags}
+    return {"start_new_session": True}
+
+
 def _profile_settings(home: Optional[str] = None) -> dict[str, Any]:
-    """``memory.tsuzuki`` from the active profile's config.yaml ({} outside Hermes). With *home*
-    (the profile the agent was initialized for), that profile's config.yaml is read when the active
-    config has no block, e.g. in a gateway serving several profiles from one process."""
+    """``memory.tsuzuki`` of a profile's config.yaml ({} outside Hermes). With *home* (the profile the agent was
+    initialized for), that profile's own config.yaml comes first: a gateway serving several profiles from one process
+    has one active config, and reading it first gave every profile the active one's settings (``forget: true`` of one
+    profile turned the forget tool on in the others). Without *home*, or when its file cannot be read, the active
+    profile's config."""
     def block_of(config: Any) -> dict[str, Any]:
         memory = config.get("memory") if isinstance(config, dict) else None
         block = memory.get(PROVIDER_NAME) if isinstance(memory, dict) else None
         return dict(block) if isinstance(block, dict) else {}
 
+    if home:
+        path = Path(home) / "config.yaml"
+        if path.is_file():
+            try:
+                import yaml
+
+                return block_of(yaml.safe_load(path.read_text(encoding="utf-8")))
+            except Exception:
+                pass  # no PyYAML here, or a file it cannot read: the active config below
     try:
         from hermes_cli.config import load_config_readonly
 
-        found = block_of(load_config_readonly() or {})
-    except Exception:
-        found = {}
-    if found or not home:
-        return found
-    try:
-        import yaml
-
-        return block_of(yaml.safe_load((Path(home) / "config.yaml").read_text(encoding="utf-8")))
+        return block_of(load_config_readonly() or {})
     except Exception:
         return {}
 
@@ -530,6 +544,8 @@ class TsuzukiProvider(MemoryProvider):
 
     def initialize(self, session_id: str, **kwargs) -> None:
         self._hermes_home = str(kwargs.get("hermes_home") or _fallback_home())
+        # Read again for this profile: a value read before (for another profile, or before initialize) must not carry over.
+        self._forget_enabled = None
         self._session_id = session_id or ""
         self._agent_context = str(kwargs.get("agent_context") or "primary").strip().lower()
         # Subagents, cron runs and flush agents may read memory but never write it.
@@ -642,7 +658,11 @@ class TsuzukiProvider(MemoryProvider):
         has upper-case keys there) Node also needs SYSTEMROOT (without it Winsock fails: no socket, no HTTP),
         USERPROFILE (its home directory, as HOME elsewhere) and TEMP / TMP (temporary files, SQLite's too)."""
         keep = ("PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE", "TMPDIR", "TZ", "SHELL",
-                "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP")
+                "SYSTEMROOT", "USERPROFILE", "TEMP", "TMP",
+                # Libraries and GPUs of the llama-servers the sidecar starts (a llama.cpp build next to its own
+                # libraries, a chosen GPU), and on Windows how programs are found and run and where apps keep data.
+                "LD_LIBRARY_PATH", "DYLD_LIBRARY_PATH", "CUDA_VISIBLE_DEVICES", "PATHEXT", "COMSPEC", "LOCALAPPDATA",
+                "APPDATA")
         env = {k: os.environ[k] for k in keep if k in os.environ}
         env.update({k: v for k, v in os.environ.items() if k.startswith(("TSUZUKI_", "EGEMMA_", "NODE_"))})
         env["HERMES_HOME"] = self._hermes_home
@@ -660,8 +680,8 @@ class TsuzukiProvider(MemoryProvider):
             log.flush()
             offset = log.tell()
             proc = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
-                                    cwd=str(self._data_dir), env=self._child_env(),
-                                    start_new_session=True, close_fds=True)
+                                    cwd=str(self._data_dir), env=self._child_env(), close_fds=True,
+                                    **_detached())
         self._proc, self._spawned_pid = proc, proc.pid
         logger.info("tsuzuki: started sidecar pid %d (%s)", proc.pid, " ".join(command))
 
@@ -800,8 +820,11 @@ class TsuzukiProvider(MemoryProvider):
                 pending = self._cache.pop((session, q), None)
             if pending is not None:
                 # In flight: waiting for it beats sending the same request a second time.
-                if pending.done.wait(0 if skip else PREFETCH_TIMEOUT_S) and pending.ok:
-                    return self._accept(pending.text, pending.ids)
+                if pending.done.wait(0 if skip else PREFETCH_TIMEOUT_S):
+                    # It failed: the same request again would fail the same way, and this turn has waited already.
+                    return self._accept(pending.text, pending.ids) if pending.ok else ""
+                # Still running: it may have opened the breaker meanwhile (a recall timed out).
+                skip = skip or self._breaker_open()
             remaining = deadline - time.monotonic()
             if skip or remaining < 0.2:
                 if skip:
@@ -1024,7 +1047,10 @@ class TsuzukiProvider(MemoryProvider):
                 args = None
         if not isinstance(args, dict):
             return _tool_error("give exactly one of session, before or all")
-        payload = {k: args[k] for k in ("session", "before", "all") if args.get(k) is not None}
+        payload = {k: args[k] for k in ("session", "before") if args.get(k) is not None}
+        # Everything is deleted only on a literal true: "all": false (or "yes", 1) must never become a scope.
+        if args.get("all") is True:
+            payload["all"] = True
         if len(payload) != 1:
             return _tool_error("give exactly one of session, before or all")
         current = payload.get("session") == "current"

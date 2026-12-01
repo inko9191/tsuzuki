@@ -37,21 +37,36 @@ export function bufferSource(buffer: Buffer): ByteSource {
   return { size: buffer.length, read: (position, length) => buffer.subarray(position, position + length) }
 }
 
-/** The largest file inside a zip that is read (a JavaScript string cannot be much longer), and the most in all. */
-export const ZIP_LIMITS = { entry: 512 * 2 ** 20, total: 2 ** 30 }
+/**
+ * The largest file inside a zip that is read (a JavaScript string cannot be much longer), the most in all, and the
+ * largest central directory read (a real export lists a few thousand files in well under a megabyte).
+ */
+export const ZIP_LIMITS = { entry: 512 * 2 ** 20, total: 2 ** 30, directory: 64 * 2 ** 20 }
+
+/**
+ * The most compressed bytes that can inflate to at most `limit` bytes. Deflate's worst case is stored blocks: 5 bytes
+ * of header per 65,535 bytes, plus the final block; anything larger is not deflate data of an allowed size.
+ */
+function maxDeflated(limit: number): number {
+  return limit + 5 * (Math.ceil(limit / 65535) + 1)
+}
 
 /**
  * The files of a zip archive whose names match `wanted` (stored or deflated entries; no zip64, no encryption). Sizes
- * are bounded (`ZIP_LIMITS`), and two entries pointing at the same data are refused, so a crafted zip cannot make it
- * inflate gigabytes.
+ * are bounded (`ZIP_LIMITS`) before anything is read or inflated, sizes the directory gives are checked against what
+ * the data holds, and two entries pointing at the same data, or of the same name, are refused, so a crafted zip cannot
+ * make it read or inflate gigabytes.
  */
-export function zipEntries(zip: Buffer | ByteSource, wanted: (name: string) => boolean, limits = ZIP_LIMITS): Map<string, Buffer> {
+export function zipEntries(zip: Buffer | ByteSource, wanted: (name: string) => boolean,
+  limits: { entry: number, total: number, directory?: number } = ZIP_LIMITS): Map<string, Buffer> {
   const src = Buffer.isBuffer(zip) ? bufferSource(zip) : zip
   const tailStart = Math.max(0, src.size - 22 - 0xffff)
   const tail = src.read(tailStart, src.size - tailStart)
   let end = -1
+  // The end record is the last 22 bytes before its comment, whose length it gives: a signature inside a comment (or
+  // inside the last file's data) is not it.
   for (let i = tail.length - 22; i >= 0; i--) {
-    if (tail.readUInt32LE(i) === 0x06054b50) { end = i; break }
+    if (tail.readUInt32LE(i) === 0x06054b50 && tail.readUInt16LE(i + 20) === tail.length - i - 22) { end = i; break }
   }
   if (end < 0) throw new Error('not a zip file (or a damaged one)')
   const count = tail.readUInt16LE(end + 10)
@@ -60,6 +75,8 @@ export function zipEntries(zip: Buffer | ByteSource, wanted: (name: string) => b
   if (count === 0xffff || cdAt === 0xffffffff || cdSize === 0xffffffff) {
     throw new Error('this zip is in the zip64 format; unzip it and give conversations.json instead')
   }
+  const directoryLimit = limits.directory ?? ZIP_LIMITS.directory
+  if (cdSize > directoryLimit) throw new Error(`damaged zip (a central directory of ${cdSize} bytes; at most ${directoryLimit} are read)`)
   if (cdAt + cdSize > src.size) throw new Error('damaged zip (central directory)')
   const cd = src.read(cdAt, cdSize)
   const out = new Map<string, Buffer>()
@@ -73,6 +90,7 @@ export function zipEntries(zip: Buffer | ByteSource, wanted: (name: string) => b
     const unpacked = cd.readUInt32LE(at + 24)
     const nameLength = cd.readUInt16LE(at + 28)
     const next = at + 46 + nameLength + cd.readUInt16LE(at + 30) + cd.readUInt16LE(at + 32)
+    if (next > cd.length) throw new Error('damaged zip (central directory)')
     const name = cd.toString('utf8', at + 46, at + 46 + nameLength)
     const local = cd.readUInt32LE(at + 42)
     if (wanted(name)) {
@@ -82,21 +100,38 @@ export function zipEntries(zip: Buffer | ByteSource, wanted: (name: string) => b
       }
       if (offsets.has(local)) throw new Error('damaged zip (two entries share their data)')
       offsets.add(local)
+      // Two files of one name: which one an unzip tool shows is up to the tool, so neither is taken.
+      if (out.has(name)) throw new Error(`damaged zip (${name} is in it twice)`)
+      const room = Math.min(limits.entry, limits.total - total)
       if (unpacked > limits.entry || total + unpacked > limits.total) throw new Error(`${name} is too large to import (${unpacked} bytes)`)
+      // Checked before the data is read: a stored entry is its own size, and deflated data can be only a little larger
+      // than what it unpacks to.
+      if (method === 0 && (size !== unpacked || size > room)) {
+        throw new Error(`damaged zip (${name} is stored as ${size} bytes but listed as ${unpacked})`)
+      }
+      if (method === 8 && size > maxDeflated(room)) throw new Error(`${name} is too large to import (${size} compressed bytes)`)
+      if (method !== 0 && method !== 8) {
+        throw new Error(`${name} uses a compression this reader does not know (method ${method}); unzip it and give the .json file`)
+      }
       const header = src.read(local, 30)
       if (header.length < 30 || header.readUInt32LE(0) !== 0x04034b50) throw new Error('damaged zip (local header)')
       const start = local + 30 + header.readUInt16LE(26) + header.readUInt16LE(28)
       if (start + size > src.size) throw new Error('damaged zip (entry data)')
       const data = src.read(start, size)
+      if (data.length !== size) throw new Error('damaged zip (entry data)')
       let file: Buffer
       if (method === 0) file = Buffer.from(data)
-      else if (method === 8) {
+      else {
         try {
-          file = inflateRawSync(data, { maxOutputLength: Math.min(limits.entry, limits.total - total) })
+          file = inflateRawSync(data, { maxOutputLength: Math.max(1, room) })
         } catch (error) {
           throw new Error(`${name} could not be unpacked within the size limit (${(error as Error).message})`)
         }
-      } else throw new Error(`${name} uses a compression this reader does not know (method ${method}); unzip it and give the .json file`)
+        // The size the directory gives is what the limits were checked with: data that unpacks to more (or less) is not
+        // what it says it is.
+        if (file.length !== unpacked) throw new Error(`damaged zip (${name} unpacks to ${file.length} bytes, not ${unpacked})`)
+      }
+      if (file.length > room) throw new Error(`${name} is too large to import (${file.length} bytes)`)
       total += file.length
       out.set(name, file)
     }
@@ -110,7 +145,8 @@ const isObject = (v: unknown): v is Json => !!v && typeof v === 'object' && !Arr
 
 function chatgpt(c: Json): ImportedConversation {
   const mapping = isObject(c.mapping) ? c.mapping as Record<string, Json> : {}
-  const created = typeof c.create_time === 'number' ? c.create_time * 1000 : undefined
+  // Whole milliseconds, as the messages' own times (`create_time` is in seconds with a fraction).
+  const created = typeof c.create_time === 'number' && Number.isFinite(c.create_time) ? Math.round(c.create_time * 1000) : undefined
   // The branch on screen: from the current node up to the root.
   const branch: Json[] = []
   const seen = new Set<string>()
@@ -129,12 +165,14 @@ function chatgpt(c: Json): ImportedConversation {
     const role = (m.author as Json | undefined)?.role
     if (role !== 'user' && role !== 'assistant') continue
     if ((m.metadata as Json | undefined)?.is_visually_hidden_from_conversation) continue
-    if (role === 'assistant' && m.recipient !== undefined && m.recipient !== 'all') continue  // a tool call
+    // A tool call names its tool as the recipient; a reply to the user has `all`, or no recipient at all (`null` in some
+    // exports: those replies were dropped before).
+    if (role === 'assistant' && m.recipient != null && m.recipient !== 'all') continue
     const content = m.content as Json | undefined
     if (content?.content_type !== 'text' && content?.content_type !== 'multimodal_text') continue
     const text = (Array.isArray(content.parts) ? content.parts : []).filter((p): p is string => typeof p === 'string').join('\n').trim()
     if (!text) continue
-    const at = typeof m.create_time === 'number' ? Math.round(m.create_time * 1000) : created
+    const at = typeof m.create_time === 'number' && Number.isFinite(m.create_time) ? Math.round(m.create_time * 1000) : created
     messages.push({ id: `chatgpt:${String(m.id ?? node.id)}`, role, text, ...(at !== undefined ? { at } : {}) })
   }
   const id = String(c.conversation_id ?? c.id ?? createHash('sha256').update(JSON.stringify([c.title, c.create_time])).digest('hex').slice(0, 16))
@@ -176,8 +214,11 @@ export function parseBackup(text: string): ImportedConversation[] {
   const byId = new Map<string, ImportedConversation>()
   for (const line of text.split('\n')) {
     if (!line.trim()) continue
-    const m = JSON.parse(line) as Json
-    if (typeof m.session !== 'string' || (m.role !== 'user' && m.role !== 'assistant') || typeof m.text !== 'string' || !m.text.trim()) continue
+    const value = JSON.parse(line) as unknown
+    if (!isObject(value)) continue
+    const m = value
+    // A message needs a conversation to go in: the memory server refuses an empty session id.
+    if (typeof m.session !== 'string' || !m.session || (m.role !== 'user' && m.role !== 'assistant') || typeof m.text !== 'string' || !m.text.trim()) continue
     const c: ImportedConversation = byId.get(m.session) ?? { id: m.session, title: '', source: 'backup', messages: [] }
     c.messages.push({ id: String(m.id ?? `${m.session}-${c.messages.length}`), role: m.role, text: m.text, ...(typeof m.at === 'number' ? { at: m.at } : {}) })
     byId.set(m.session, c)
@@ -210,7 +251,9 @@ export function readExport(path: string): ImportedConversation[] {
     }
     if (size > ZIP_LIMITS.entry) throw new Error(`${path} is too large to read at once (${size} bytes)`)
     const text = src.read(0, size).toString('utf8')
-    return text.trimStart().startsWith('{') ? parseBackup(text) : parseConversations(JSON.parse(text))
+    // An empty backup (`export` of an empty memory writes an empty file) holds no conversations; JSON.parse('') threw.
+    if (!text.trim()) return []
+    return /\.jsonl$/i.test(path) || text.trimStart().startsWith('{') ? parseBackup(text) : parseConversations(JSON.parse(text))
   } finally {
     closeSync(fd)
   }

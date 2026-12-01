@@ -58,6 +58,10 @@ export function textOf(content: unknown): string {
 
 type ChatMessage = Record<string, unknown> & { role?: unknown, content?: unknown }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
+}
+
 /** A message's content key: its role and text, not its position. */
 export function contentKey(role: string, text: string): string {
   return createHash('sha256').update(JSON.stringify([role, text.trim()])).digest('hex').slice(0, 20)
@@ -149,14 +153,16 @@ export function proxyHandler(options: ProxyOptions): (req: IncomingMessage, res:
   let recallWarned = false
 
   /**
-   * Sends the request upstream and the answer back as it arrives; resolves with the reply text (chat completions).
-   * Plain node:http: redirects are passed to the client, never followed (they could lead off this machine), and a
-   * long generation on a slow machine is not cut by a client-side timeout.
+   * Sends the request upstream and the answer back as it arrives; resolves with the reply text when `capture` (chat
+   * completions), else with ''. Plain node:http: redirects are passed to the client, never followed (they could lead off
+   * this machine), and a long generation on a slow machine is not cut by a client-side timeout. The answer is asked for
+   * uncompressed (`accept-encoding: identity`), so its text can be kept; a server that compresses anyway has its
+   * `content-encoding` passed on, and that reply is not kept.
    */
-  function forward(req: IncomingMessage, res: ServerResponse, path: string, body: Buffer | null): Promise<string> {
+  function forward(req: IncomingMessage, res: ServerResponse, path: string, body: Buffer | null, capture = false): Promise<string> {
     return new Promise(resolve => {
       const target = new URL(upstream + path)
-      const headers: Record<string, string | number> = {}
+      const headers: Record<string, string | number> = { 'accept-encoding': 'identity' }
       for (const name of ['content-type', 'accept']) {
         const value = req.headers[name]
         if (typeof value === 'string') headers[name] = value
@@ -167,16 +173,20 @@ export function proxyHandler(options: ProxyOptions): (req: IncomingMessage, res:
       const out = send(target, { method: req.method, headers }, answer => {
         const type = String(answer.headers['content-type'] ?? 'application/json')
         const streamed = /event-stream/.test(type)
-        res.writeHead(answer.statusCode ?? 502, { 'content-type': type, ...(streamed ? { 'cache-control': 'no-cache' } : {}) })
-        const reply = new ReplyText(streamed)
+        const encoding = answer.headers['content-encoding']
+        const encoded = typeof encoding === 'string' && encoding.trim() !== '' && encoding.trim().toLowerCase() !== 'identity'
+        res.writeHead(answer.statusCode ?? 502, { 'content-type': type, ...(streamed ? { 'cache-control': 'no-cache' } : {}),
+          ...(encoded ? { 'content-encoding': encoding } : {}) })
+        // Compressed bytes are not text: nothing is captured from them.
+        const reply = capture && !encoded ? new ReplyText(streamed) : null
         answer.on('data', (chunk: Buffer) => {
-          reply.push(chunk)
+          reply?.push(chunk)
           if (!res.write(chunk)) { answer.pause(); res.once('drain', () => answer.resume()) }
         })
         answer.on('end', () => {
           res.end()
           const ok = (answer.statusCode ?? 500) >= 200 && (answer.statusCode ?? 500) < 300
-          resolve(ok ? reply.end() : '')
+          resolve(ok && reply ? reply.end() : '')
         })
         answer.on('error', error => {
           options.log('warn', `proxy: the answer from ${upstream} broke off: ${error.message}`)
@@ -210,25 +220,40 @@ export function proxyHandler(options: ProxyOptions): (req: IncomingMessage, res:
   }
 
   async function chat(req: IncomingMessage, res: ServerResponse, path: string, raw: Buffer): Promise<void> {
-    let b: Record<string, unknown>
+    // The client hanging up (its own timeout, the user stopping the chat) stops the recall made for it, and the request
+    // is then neither forwarded nor its reply stored.
+    const gone = new AbortController()
+    res.once('close', () => { if (!res.writableFinished) gone.abort(new Error('the client closed the request')) })
+    let parsed: unknown
     try {
-      b = JSON.parse(raw.toString('utf8')) as Record<string, unknown>
+      parsed = JSON.parse(raw.toString('utf8'))
     } catch {
       return void await forward(req, res, path, raw)  // the server says what is wrong with it
     }
-    const messages = Array.isArray(b.messages) ? b.messages as ChatMessage[] : []
+    // `null`, a list or a number: not a chat request this proxy can read; the server says what is wrong with it.
+    if (!isRecord(parsed)) return void await forward(req, res, path, raw)
+    const b = parsed
+    // Entries that are not message objects (`[null]`) are the server's to refuse, not a reason to fail here.
+    const messages = Array.isArray(b.messages) ? b.messages as unknown[] : []
+    const objects = messages.filter(isRecord) as ChatMessage[]
     const last = messages.at(-1)
-    const query = last?.role === 'user' ? textOf(last.content) : ''
+    const lastRole = isRecord(last) ? last.role : undefined
+    const query = lastRole === 'user' ? textOf((last as ChatMessage).content) : ''
     const off = String(req.headers['x-memory'] ?? '').toLowerCase() === 'off'
-    if (!query.trim() || off || isAppTask(query)) return void await forward(req, res, path, raw)
-
-    const said = messages.map(m => ({ role: String(m.role), text: textOf(m.content) }))
+    const said = objects.map(m => ({ role: String(m.role), text: textOf(m.content) }))
       .filter(m => (m.role === 'user' || m.role === 'assistant') && m.text.trim())
       .map(m => ({ ...m, key: contentKey(m.role, m.text) }))
+    // After a tool result the model answers the user's last message: that answer is stored too (before, only replies to
+    // a user message were, so an agent's final answer after its tool calls was lost). Nothing is recalled for it: the
+    // recall was added before that user message already.
+    const afterTool = lastRole === 'tool' && !off && said.length > 0 && !isAppTask(said.findLast(m => m.role === 'user')?.text ?? '')
+    if (!afterTool && (!query.trim() || off || isAppTask(query))) return void await forward(req, res, path, raw)
+
     const seen = new Map<string, number>()
     const ids = new Set<string>()
     const stored = await options.queue(() => {
-      const session = conversation(said.slice(0, -1))
+      // After a tool result every message the app sent is an earlier one; else the last one is the new message.
+      const session = conversation(afterTool ? said : said.slice(0, -1))
       const turns = said.map(m => {
         const occurrence = seen.get(m.key) ?? 0
         seen.set(m.key, occurrence + 1)
@@ -241,21 +266,26 @@ export function proxyHandler(options: ProxyOptions): (req: IncomingMessage, res:
     options.index(stored.turns.filter((t): t is StoredTurn => t !== null))
 
     let sent = messages
-    try {
-      await options.settled()
-      // Leave out what the app sent (the model reads it anyway), wherever it is stored.
-      const found = await options.memory.retrieve(query, { rerank: false, budgetTokens: options.budgetTokens,
-        minSimilarity: options.minSimilarity, inContext: t => ids.has(t.id) })
-      if (found.text) sent = withRecall(messages, recallText(found.text))
-      options.log('info', `proxy: ${recallNote(found, options.minSimilarity)}`)
-      recallWarned = false
-    } catch (error) {
-      // The chat goes on without memory (the embedding model may be down); said once until a recall works again.
-      if (!recallWarned) options.log('warn', `proxy: recall skipped: ${(error as Error).message}`)
-      recallWarned = true
+    if (!afterTool) {
+      try {
+        await options.settled()
+        if (gone.signal.aborted) return
+        // Leave out what the app sent (the model reads it anyway), wherever it is stored.
+        const found = await options.memory.retrieve(query, { rerank: false, budgetTokens: options.budgetTokens,
+          minSimilarity: options.minSimilarity, inContext: t => ids.has(t.id), signal: gone.signal })
+        if (found.text) sent = withRecall(messages as ChatMessage[], recallText(found.text))
+        options.log('info', `proxy: ${recallNote(found, options.minSimilarity)}`)
+        recallWarned = false
+      } catch (error) {
+        if (gone.signal.aborted) return
+        // The chat goes on without memory (the embedding model may be down); said once until a recall works again.
+        if (!recallWarned) options.log('warn', `proxy: recall skipped: ${(error as Error).message}`)
+        recallWarned = true
+      }
     }
-    const reply = await forward(req, res, path, Buffer.from(JSON.stringify({ ...b, messages: sent })))
-    if (!reply.trim()) return
+    if (gone.signal.aborted) return  // nobody to answer: the model server is not asked
+    const reply = await forward(req, res, path, sent === messages ? raw : Buffer.from(JSON.stringify({ ...b, messages: sent })), true)
+    if (!reply.trim() || gone.signal.aborted) return
     const key = contentKey('assistant', reply)
     const turn = await options.queue(() => options.memory.record({
       id: messageId(key, stored.session, seen.get(key) ?? 0), session: stored.session, role: 'assistant', text: reply },
@@ -264,8 +294,16 @@ export function proxyHandler(options: ProxyOptions): (req: IncomingMessage, res:
   }
 
   return async (req, res) => {
-    const path = new URL(req.url ?? '/', 'http://localhost').pathname
+    let url: URL
+    try {
+      url = new URL(req.url ?? '/', 'http://localhost')
+    } catch {
+      req.resume()
+      return fail(res, 400, 'malformed request URL')
+    }
+    const path = url.pathname
     if (!path.startsWith('/v1/')) return fail(res, 404, 'not found: the proxy serves /v1/...')
+    // The query as the client sent it (a parsed URL re-encodes it).
     const rest = path.slice(3) + (req.url?.includes('?') ? req.url.slice(req.url.indexOf('?')) : '')
     try {
       const raw = req.method === 'GET' || req.method === 'HEAD' ? null : await rawBody(req)

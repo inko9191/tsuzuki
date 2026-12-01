@@ -24,3 +24,27 @@ describe('dsh e2e scripts', () => {
     })
   }
 })
+
+describe('desktop installer (2026-12 audit)', () => {
+  // Runs only as far as its checks: DSH_HOME points nowhere, so even a URL that passes stops before anything is built,
+  // backed up or written (at the running app, the missing app CLI, or the missing profile).
+  const script = fileURLToPath(new URL('../scripts/install-desktop.sh', import.meta.url))
+  const run = url => spawnSync('bash', [script, 'llamacpp', url], { encoding: 'utf8', env: { ...process.env, DSH_HOME: '/nonexistent-dsh-home' } })
+  it('takes only an embedding URL on this machine, checked by URL parsing', { skip: process.platform === 'win32' && 'bash script for macOS' }, () => {
+    for (const [url, why] of [['http://127.0.0.1:8291@example.com/v1', /user name or password/], ['http://evil.example:8291/v1', /not this machine/],
+      ['http://127.0.0.1:8291/v1\nmalicious: true', /line break/], ['ftp://127.0.0.1/v1', /not http/], ['not a url', /not a URL/]]) {
+      const r = run(url)
+      assert.equal(r.status, 1, url)
+      assert.match(r.stderr, /the embedding URL must be on this machine/, url)
+      assert.match(r.stderr, why, url)
+    }
+    for (const url of ['http://127.0.0.1:8291/v1', 'http://localhost:8291/v1', 'http://[::1]:8291/v1']) {
+      const r = run(url)
+      assert.equal(r.status, 1, 'stopped by a later check')
+      assert.doesNotMatch(r.stderr, /embedding URL/, url)
+    }
+    const text = readFileSync(script, 'utf8')
+    assert.match(text, /baseUrl: \$\(yaml_quote "\$embed_url"\)/, 'the URL is written quoted')
+    assert.match(text, /step npx -y pnpm@10\.26\.1 install --frozen-lockfile\nstep npx -y pnpm@10\.26\.1 run build/, 'dependencies before the build')
+  })
+})

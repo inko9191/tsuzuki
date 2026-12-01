@@ -11,7 +11,7 @@
  */
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { existsSync, openSync, realpathSync } from 'node:fs'
+import { closeSync, existsSync, openSync, realpathSync } from 'node:fs'
 import { dirname, join, resolve, sep } from 'node:path'
 import { createInterface } from 'node:readline'
 import { fileURLToPath } from 'node:url'
@@ -117,11 +117,20 @@ export function mcpHandler(sidecar: Sidecar, options: { forget: boolean, session
     /** Whether `remember` stored anything (the segment is then closed at exit, so its facts are extracted at once). */
     get saved() { return saved },
     async handle(message: unknown): Promise<Record<string, unknown> | null> {
-      const m = message as { jsonrpc?: string, id?: string | number | null, method?: unknown, params?: Record<string, unknown> }
-      const notification = !m || typeof m !== 'object' || !('id' in m) || m.id === null
+      // Not a request object at all (`null`, a number, a batch array, which MCP does not use): an error with no id.
+      if (!message || typeof message !== 'object' || Array.isArray(message)) {
+        return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request: expected a JSON-RPC object' } }
+      }
+      const m = message as { jsonrpc?: string, id?: unknown, method?: unknown, params?: Record<string, unknown> }
+      // A notification has no id at all; an id that is present must be a string or a number (MCP: never null).
+      const notification = !('id' in m)
+      const validId = typeof m.id === 'string' || (typeof m.id === 'number' && Number.isFinite(m.id))
+      if (!notification && !validId) {
+        return { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request: id must be a string or a number' } }
+      }
       const reply = (result: unknown) => notification ? null : { jsonrpc: '2.0', id: m.id, result }
-      const fail = (code: number, text: string) => notification ? null : { jsonrpc: '2.0', id: m?.id ?? null, error: { code, message: text } }
-      if (!m || typeof m !== 'object' || typeof m.method !== 'string') return fail(-32600, 'invalid request')
+      const fail = (code: number, text: string) => notification ? null : { jsonrpc: '2.0', id: m.id, error: { code, message: text } }
+      if (typeof m.method !== 'string' || !m.method) return fail(-32600, 'invalid request: method is required')
       switch (m.method) {
         case 'initialize': {
           const asked = String(m.params?.protocolVersion ?? '')
@@ -169,10 +178,20 @@ function real(path: string): string {
   }
 }
 
+/**
+ * The address a client of a sidecar listening on `host` connects to: the host itself (bracketed when it is IPv6, as
+ * `::1` is), or this machine's loopback when it listens on every interface (or names none).
+ */
+export function sidecarBase(host: string, port: number): string {
+  const h = String(host ?? '').trim().replace(/^\[|\]$/g, '')
+  const at = !h || h === '0.0.0.0' ? '127.0.0.1' : h === '::' ? '::1' : h
+  return `http://${at.includes(':') ? `[${at}]` : at}:${port}`
+}
+
 /** The sidecar of `configPath` over HTTP; started detached (and left running) when it does not answer. */
 export function httpSidecar(configPath: string, serverJs: string): Sidecar {
   const config = loadConfig(configPath)
-  const base = `http://127.0.0.1:${config.port}`
+  const base = sidecarBase(config.host, config.port)
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (config.token) headers.authorization = `Bearer ${config.token}`
   /**
@@ -191,13 +210,20 @@ export function httpSidecar(configPath: string, serverJs: string): Sidecar {
     }
   }
   const other = () => new Error(`another program answers on port ${config.port}; set a different "port" in ${configPath}`)
+  /**
+   * Whether our sidecar answers, for this memory. Asked before every request, so it uses the brief health answer (no
+   * row counts): the full one scans every message and fact of the store.
+   */
   const healthy = async () => {
     const who = await listener()
     if (who === 'other') throw other()
     if (who === 'none') return false
-    const r = await fetch(`${base}/health`, { headers, signal: AbortSignal.timeout(2000) }).catch(() => null)
-    if (!r?.ok) return false
-    const h = await r.json() as { dataDir?: string }
+    const r = await fetch(`${base}/health?brief=1`, { headers, signal: AbortSignal.timeout(2000) }).catch(() => null)
+    if (!r?.ok) {
+      await r?.body?.cancel()
+      return false
+    }
+    const h = await r.json().catch(() => ({})) as { dataDir?: string }
     if (h.dataDir && real(h.dataDir) !== real(config.dataDir)) {
       throw new Error(`${base} serves another memory (${h.dataDir}); set a different "port" in ${configPath}`)
     }
@@ -206,8 +232,13 @@ export function httpSidecar(configPath: string, serverJs: string): Sidecar {
   let starting: Promise<void> | null = null
   const ensure = () => starting ??= (async () => {
     if (await healthy()) return
+    let child: ReturnType<typeof spawn>
     const log = openSync(join(dirname(configPath), 'sidecar.log'), 'a', 0o600)
-    const child = spawn(process.execPath, [serverJs, '--config', configPath], { detached: true, stdio: ['ignore', log, log], windowsHide: true })
+    try {
+      child = spawn(process.execPath, [serverJs, '--config', configPath], { detached: true, stdio: ['ignore', log, log], windowsHide: true })
+    } finally {
+      closeSync(log)  // the child has its own copy; this process kept one open per start before
+    }
     let exitedAt = 0
     child.once('exit', () => { exitedAt = Date.now() })
     child.once('error', () => { exitedAt = Date.now() })
@@ -242,30 +273,57 @@ export function httpSidecar(configPath: string, serverJs: string): Sidecar {
   }
 }
 
-/** Serves `handler` over newline-delimited JSON-RPC on stdin / stdout until stdin ends. */
-export async function serveStdio(handler: ReturnType<typeof mcpHandler>, input = process.stdin, output = process.stdout): Promise<void> {
+/**
+ * Serves `handler` over newline-delimited JSON-RPC on stdin / stdout until stdin ends. A client that closed its end of
+ * stdout (EPIPE) ends the serving instead of the process (an unhandled 'error' event on the stream ended it).
+ */
+export async function serveStdio(handler: ReturnType<typeof mcpHandler>, input: NodeJS.ReadableStream = process.stdin,
+  output: NodeJS.WritableStream = process.stdout): Promise<void> {
   const pending = new Set<Promise<void>>()
-  for await (const line of createInterface({ input, crlfDelay: Infinity })) {
+  const lines = createInterface({ input, crlfDelay: Infinity })
+  let broken = false
+  const onError = (error: NodeJS.ErrnoException) => {
+    if (!broken) process.stderr.write(`tsuzuki mcp: the client stopped reading (${error.code ?? error.message})\n`)
+    broken = true
+    lines.close()
+  }
+  output.on('error', onError)
+  const write = (value: unknown) => {
+    if (broken) return
+    try {
+      output.write(JSON.stringify(value) + '\n')
+    } catch (error) {
+      onError(error as NodeJS.ErrnoException)
+    }
+  }
+  for await (const line of lines) {
+    if (broken) break
     if (!line.trim()) continue
     let message: unknown
     try {
       message = JSON.parse(line)
     } catch {
-      output.write(JSON.stringify({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } }) + '\n')
+      write({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } })
       continue
     }
     // Calls run concurrently (a slow recall must not hold a ping); each answer is one line.
-    const work = handler.handle(message).then(r => { if (r) output.write(JSON.stringify(r) + '\n') })
+    const work = handler.handle(message).then(r => { if (r) write(r) })
       .catch(e => { process.stderr.write(`tsuzuki mcp: ${String(e)}\n`) })
     pending.add(work)
     void work.finally(() => pending.delete(work))
   }
   await Promise.all(pending)
+  // The listener stays: a stream emits a write's error on a later tick, after this function may have returned.
 }
 
 export async function main(argv = process.argv): Promise<void> {
   const at = argv.indexOf('--config')
-  const configPath = at >= 0 ? argv[at + 1]! : defaultConfigPath()
+  const given = at >= 0 ? argv[at + 1] : undefined
+  if (at >= 0 && (!given || given.startsWith('--'))) {
+    process.stderr.write('tsuzuki mcp: --config needs the path of a config.json\n')
+    process.exit(2)
+  }
+  const configPath = given ?? defaultConfigPath()
   if (!existsSync(configPath)) {
     process.stderr.write(`tsuzuki mcp: ${configPath} does not exist. Run "node scripts/setup.mjs" first `
       + '(it downloads the models and writes this config).\n')

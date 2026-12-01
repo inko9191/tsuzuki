@@ -22,12 +22,59 @@
 #include <fcntl.h>
 #include <unistd.h>
 
+// Metal 4 and the Apple10 GPU family exist only in the macOS 26 SDK and later: with an older SDK the engine builds
+// without them (no MPP path; the family checks report false).
+#if defined(__MAC_OS_X_VERSION_MAX_ALLOWED) && __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000
+#define EGEMMA_HAS_METAL4_SDK 1
+#else
+#define EGEMMA_HAS_METAL4_SDK 0
+#endif
+
 namespace egemma {
 namespace {
 using Shape = std::vector<size_t>;
 NSString* ns(const std::string& s) { return [NSString stringWithUTF8String:s.c_str()]; }
-std::string str(NSString* s) { return s ? std::string(s.UTF8String) : std::string(); }
+std::string str(NSString* s) {
+    // Only strings: a JSON number or list where a string belongs would otherwise raise an Objective-C exception
+    // (unrecognized selector), which C++ cannot catch: the process aborted on a malformed model file.
+    if (!s || ![s isKindOfClass:NSString.class]) return std::string();
+    const char* utf8 = s.UTF8String;
+    return utf8 ? std::string(utf8) : std::string();
+}
 void require(bool ok, const std::string& message) { if (!ok) throw std::runtime_error(message); }
+// Type-checked access to parsed JSON (model files are input: every value is checked before it is used).
+NSDictionary* as_dict(id v, const std::string& what) {
+    require(v != nil && [v isKindOfClass:NSDictionary.class], "Expected a JSON object: " + what);
+    return v;
+}
+NSArray* as_array(id v, const std::string& what) {
+    require(v != nil && [v isKindOfClass:NSArray.class], "Expected a JSON array: " + what);
+    return v;
+}
+NSString* as_string(id v, const std::string& what) {
+    require(v != nil && [v isKindOfClass:NSString.class], "Expected a JSON string: " + what);
+    return v;
+}
+uint64_t as_u64(id v, const std::string& what) {
+    require(v != nil && [v isKindOfClass:NSNumber.class], "Expected a JSON number: " + what);
+    double n = [v doubleValue];
+    require(n >= 0 && n <= 9007199254740992.0 && std::floor(n) == n, "Expected a non-negative integer: " + what);
+    return static_cast<uint64_t>(n);
+}
+// A JSON boolean (or 0/1); absent and null are false.
+bool flag(NSDictionary* d, NSString* key) {
+    id v = d[key];
+    if (!v || v == id(NSNull.null)) return false;
+    require([v isKindOfClass:NSNumber.class], "Expected a boolean: " + str(key));
+    return [v boolValue];
+}
+// A file a model directory names (modules.json paths, shard names): relative, and inside the directory.
+std::filesystem::path inside(const std::filesystem::path& directory, const std::string& relative, const std::string& what) {
+    std::filesystem::path p(relative);
+    require(!p.is_absolute() && !p.has_root_name() && !p.has_root_directory(), what + " must be a relative path: " + relative);
+    for (const auto& part : p.lexically_normal()) require(part != "..", what + " must stay inside the model directory: " + relative);
+    return directory / p;
+}
 id read_json(const std::filesystem::path& path) {
     NSData* data = [NSData dataWithContentsOfFile:ns(path.string())];
     require(data != nil, "Cannot read " + path.string());
@@ -43,6 +90,7 @@ std::string json_string(id value) {
     return std::string(static_cast<const char*>(data.bytes), data.length);
 }
 uint32_t integer(NSDictionary* d, NSString* key, uint32_t fallback) {
+    if (!d) return fallback;
     id v = d[key];
     if (!v) return fallback;
     require([v isKindOfClass:NSNumber.class], "Expected integer " + str(key));
@@ -51,6 +99,7 @@ uint32_t integer(NSDictionary* d, NSString* key, uint32_t fallback) {
     return static_cast<uint32_t>(n);
 }
 float number(NSDictionary* d, NSString* key, float fallback) {
+    if (!d) return fallback;
     id v = d[key];
     if (!v) return fallback;
     require([v isKindOfClass:NSNumber.class] && std::isfinite([v doubleValue]), "Invalid number " + str(key));
@@ -109,12 +158,15 @@ std::string device_info() {
     @autoreleasepool {
         id<MTLDevice> device = MTLCreateSystemDefaultDevice();
         require(device != nil, "No Metal device available");
-        bool metal4 = false;
+        bool metal4 = false, apple10 = false;
+#if EGEMMA_HAS_METAL4_SDK
         if (@available(macOS 26.0, *)) metal4 = [device supportsFamily:MTLGPUFamilyMetal4];
+        apple10 = [device supportsFamily:MTLGPUFamilyApple10];
+#endif
         return json_string(@{@"device": device.name, @"unified_memory": @(device.hasUnifiedMemory),
             @"max_buffer_bytes": @(device.maxBufferLength),
             @"recommended_working_set_bytes": @(device.recommendedMaxWorkingSetSize),
-            @"apple_gpu_family_10": @([device supportsFamily:MTLGPUFamilyApple10]),
+            @"apple_gpu_family_10": @(apple10),
             @"metal4_family": @(metal4)});
     }
 }
@@ -155,6 +207,9 @@ struct Engine::Impl {
     // Test hook (scripts/validate_v1.py --mutations): disables one Gemma 3
     // rule so the validation can show it detects that error.
     std::string mutation;
+    // Test hook (scripts/test_native_safety.py): EGEMMA_TEST_FAULT=encode_once makes the first encode() throw while
+    // its compute encoder is open, to show the engine ends it and works on the next call.
+    std::string fault;
     std::string prefix;
     size_t skipped_towers = 0, defaulted_scalars = 0;
     std::map<std::string, size_t> source_dtypes;
@@ -185,9 +240,17 @@ struct Engine::Impl {
     size_t scratch_cursor = 0;
     bool scratch_enabled = false;
 
+    id<MTLCommandBuffer> command_buffer() {
+        id<MTLCommandBuffer> cb = [queue commandBuffer];
+        require(cb != nil, "Metal command buffer could not be created");
+        return cb;
+    }
     id<MTLComputeCommandEncoder> start(id<MTLCommandBuffer> cb) {
         active_cb = cb;
-        return profiling && !dispatch_sampling ? nil : [cb computeCommandEncoder];
+        if (profiling && !dispatch_sampling) return nil;  // one encoder per dispatch (see dispatch())
+        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+        require(enc != nil, "Metal compute encoder could not be created");
+        return enc;
     }
 
     Tensor allocate(size_t n, size_t element_bytes = 0) {
@@ -239,6 +302,7 @@ struct Engine::Impl {
                 pass.sampleBufferAttachments[0].startOfEncoderSampleIndex = 2*index;
                 pass.sampleBufferAttachments[0].endOfEncoderSampleIndex = 2*index+1;
                 enc = [active_cb computeCommandEncoderWithDescriptor:pass];
+                require(enc != nil, "Metal compute encoder could not be created");
             }
         }
         dispatch_names.push_back(label.empty() ? name : name+":"+label); ++dispatch_counts[name]; label.clear();
@@ -258,8 +322,9 @@ struct Engine::Impl {
                  std::initializer_list<Tensor> buffers, const P& p, size_t count) {
         dispatch(enc, name, buffers, p, MTLSizeMake((count+255)/256,1,1), MTLSizeMake(256,1,1));
     }
-    void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> enc) {
-        [enc endEncoding]; [cb commit];
+    // Ends `enc` (and clears it, so the encode guard does not end it twice), commits and waits.
+    void finish(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> __strong& enc) {
+        [enc endEncoding]; enc = nil; [cb commit];
         auto begin = std::chrono::steady_clock::now();
         [cb waitUntilCompleted]; ++waits;
         wait_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now()-begin).count();
@@ -360,7 +425,8 @@ struct Engine::Impl {
 
     // Config derivation mirrors config.py L17-43 and L113-174. Unknown
     // numerical fields are rejected rather than silently approximated.
-    void configure(NSDictionary* raw) {
+    void configure(id parsed) {
+        NSDictionary* raw=as_dict(parsed,"config.json");
         NSDictionary* cfg=raw[@"text_config"] ?: raw;
         require([cfg isKindOfClass:NSDictionary.class],"Invalid text_config");
         std::set<std::string> known={"vocab_size","hidden_size","intermediate_size","num_hidden_layers","num_attention_heads",
@@ -377,7 +443,7 @@ struct Engine::Impl {
             // Gemma3TextConfig fields (transformers models/gemma3/configuration_gemma3.py).
             known.insert({"_sliding_window_pattern","attn_logit_softcapping","final_logit_softcapping","query_pre_attn_scalar",
                           "rope_local_base_freq","rope_scaling","rope_theta","use_bidirectional_attention"});
-            require([cfg[@"use_bidirectional_attention"] boolValue],"Only bidirectional Gemma 3 (EmbeddingGemma) is supported");
+            require(flag(cfg,@"use_bidirectional_attention"),"Only bidirectional Gemma 3 (EmbeddingGemma) is supported");
             for(NSString* key in @[@"attn_logit_softcapping",@"final_logit_softcapping",@"rope_scaling"])
                 require(!cfg[key] || cfg[key]==id(NSNull.null),"Unsupported Gemma 3 option " + str(key));
             if(const char* m=getenv("EGEMMA_TEST_MUTATION")) mutation=m;
@@ -400,7 +466,7 @@ struct Engine::Impl {
         require(size_t(count)*ple_width<=UINT32_MAX,"PLE dimension overflow");
         NSString* act=cfg[@"hidden_activation"] ?: @"gelu_pytorch_tanh";
         require([act isEqual:@"gelu_pytorch_tanh"] || [act isEqual:@"gelu_tanh"],"Only the released model's tanh GELU is supported");
-        exact_gelu=false; attention_bias=[cfg[@"attention_bias"] boolValue];
+        exact_gelu=false; attention_bias=flag(cfg,@"attention_bias");
         NSArray* types=cfg[@"layer_types"];
         if(types==id(NSNull.null)) types=nil;
         if(types) require([types isKindOfClass:NSArray.class] && types.count==count,"Invalid layer_types");
@@ -459,13 +525,8 @@ struct Engine::Impl {
         std::set<std::filesystem::path> shards;
         auto index=directory/"model.safetensors.index.json";
         if(std::filesystem::exists(index)) {
-            NSDictionary* map=read_json(index)[@"weight_map"];
-            require([map isKindOfClass:NSDictionary.class],"Invalid safetensors index");
-            for(NSString* key in map) {
-                std::filesystem::path p=str(map[key]);
-                require(!p.is_absolute() && p.lexically_normal().string().find("..") == std::string::npos,"Invalid shard path");
-                shards.insert(directory/p);
-            }
+            NSDictionary* map=as_dict(as_dict(read_json(index),"safetensors index")[@"weight_map"],"safetensors index weight_map");
+            for(NSString* key in map) shards.insert(inside(directory,str(as_string(map[key],"shard of "+str(key))),"Shard path"));
         } else shards.insert(directory/"model.safetensors");
         struct Descriptor { std::shared_ptr<Mapping> file; NSDictionary* desc; size_t start; };
         std::map<std::string,Descriptor> tensors;
@@ -480,7 +541,8 @@ struct Engine::Impl {
             require([header isKindOfClass:NSDictionary.class],"Invalid safetensors header JSON");
             for(NSString* key in header) {
                 std::string name=str(key); if(name=="__metadata__") continue;
-                require(tensors.emplace(name,Descriptor{f,header[key],size_t(header_bytes)+8}).second,"Duplicate tensor " + name);
+                NSDictionary* desc=as_dict(header[key],"safetensors entry "+name);
+                require(tensors.emplace(name,Descriptor{f,desc,size_t(header_bytes)+8}).second,"Duplicate tensor " + name);
                 if(ends_with(name,"embed_tokens.weight") && !tower(name)) prefixes.insert(name.substr(0,name.size()-19));
             }
         }
@@ -517,16 +579,15 @@ struct Engine::Impl {
             }
             std::string rel=name.substr(prefix.size()); auto want=expected.find(rel);
             require(want!=expected.end(),"Unexpected text tensor " + rel);
-            const auto& d=item.second; NSArray* dims=d.desc[@"shape"]; Shape shape;
-            require([dims isKindOfClass:NSArray.class],"Missing tensor shape");
-            for(NSNumber* v in dims) shape.push_back(v.unsignedLongLongValue);
+            const auto& d=item.second; NSArray* dims=as_array(d.desc[@"shape"],"shape of "+rel); Shape shape;
+            for(id v in dims) shape.push_back(size_t(as_u64(v,"shape of "+rel)));
             require(shape==want->second,"Shape mismatch for " + rel);
-            size_t n=product(shape); NSString* dtype=d.desc[@"dtype"];
+            size_t n=product(shape); NSString* dtype=as_string(d.desc[@"dtype"],"dtype of "+rel);
             size_t bytes=[dtype isEqual:@"F32"] ? 4 : 2;
             require([dtype isEqual:@"F32"] || [dtype isEqual:@"F16"] || [dtype isEqual:@"BF16"],"Unsupported weight dtype");
-            NSArray* offsets=d.desc[@"data_offsets"];
-            require([offsets isKindOfClass:NSArray.class] && offsets.count==2,"Invalid data_offsets");
-            uint64_t begin=[offsets[0] unsignedLongLongValue],end=[offsets[1] unsignedLongLongValue];
+            NSArray* offsets=as_array(d.desc[@"data_offsets"],"data_offsets of "+rel);
+            require(offsets.count==2,"Invalid data_offsets");
+            uint64_t begin=as_u64(offsets[0],"data_offsets of "+rel),end=as_u64(offsets[1],"data_offsets of "+rel);
             require(begin<=end && end<=d.file->size-d.start && n<=SIZE_MAX/bytes && end-begin==n*bytes,"Invalid tensor data length");
             const char* src=static_cast<const char*>(d.file->data)+d.start+begin;
             Tensor t=allocate(n);
@@ -575,17 +636,24 @@ struct Engine::Impl {
         for(const auto& dir:dense_modules) {
             Mapping f(dir/"model.safetensors");
             uint64_t header_bytes; std::memcpy(&header_bytes,f.data,8);
-            require(header_bytes<=f.size-8,"Invalid Dense safetensors header");
-            NSDictionary* header=[NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:static_cast<const char*>(f.data)+8 length:header_bytes] options:0 error:nil];
+            require(header_bytes<=f.size-8 && header_bytes<=100000000,"Invalid Dense safetensors header length");
+            NSDictionary* header=as_dict([NSJSONSerialization JSONObjectWithData:[NSData dataWithBytes:static_cast<const char*>(f.data)+8 length:header_bytes] options:0 error:nil],
+                                         "Dense safetensors header");
             NSDictionary* d=header[@"linear.weight"];
             require([d isKindOfClass:NSDictionary.class] && header.count<=2,"Dense module must hold exactly linear.weight (no bias)");
-            NSArray* dims=d[@"shape"]; NSArray* offsets=d[@"data_offsets"];
-            require([d[@"dtype"] isEqual:@"F32"] && dims.count==2 && [dims[1] unsignedIntValue]==width,"Dense weight must be F32 [out, previous width]");
-            uint32_t out=[dims[0] unsignedIntValue];
-            uint64_t begin=[offsets[0] unsignedLongLongValue], end=[offsets[1] unsignedLongLongValue];
-            require(end-begin==uint64_t(out)*width*4 && end<=f.size-8-header_bytes,"Invalid Dense data length");
-            const float* w=reinterpret_cast<const float*>(static_cast<const char*>(f.data)+8+header_bytes+begin);
-            std::vector<double> wd(w,w+size_t(out)*width), next(size_t(out)*hidden);
+            NSArray* dims=as_array(d[@"shape"],"Dense weight shape"); NSArray* offsets=as_array(d[@"data_offsets"],"Dense data_offsets");
+            require([d[@"dtype"] isEqual:@"F32"] && dims.count==2 && offsets.count==2,"Dense weight must be F32 [out, previous width]");
+            uint64_t out64=as_u64(dims[0],"Dense weight shape"), in64=as_u64(dims[1],"Dense weight shape");
+            // A Dense projection maps to an embedding width, not to millions of values (which would overflow below).
+            require(in64==width && out64>0 && out64<=65536,"Dense weight must be F32 [out, previous width] with 0 < out <= 65536");
+            uint32_t out=static_cast<uint32_t>(out64);
+            uint64_t begin=as_u64(offsets[0],"Dense data_offsets"), end=as_u64(offsets[1],"Dense data_offsets");
+            uint64_t data_bytes=f.size-8-header_bytes;
+            require(begin<=end && end<=data_bytes && end-begin==uint64_t(out)*width*4,"Invalid Dense data length");
+            // Copied, not cast: the data need not be aligned for float.
+            std::vector<float> w(size_t(out)*width);
+            std::memcpy(w.data(),static_cast<const char*>(f.data)+8+header_bytes+begin,w.size()*sizeof(float));
+            std::vector<double> wd(w.begin(),w.end()), next(size_t(out)*hidden);
             cblas_dgemm(CblasRowMajor,CblasNoTrans,CblasNoTrans,int(out),int(hidden),int(width),1.0,wd.data(),int(width),
                         fold.data(),int(hidden),0.0,next.data(),int(hidden));  // next = W * fold
             fold.swap(next); width=out;
@@ -638,12 +706,13 @@ struct Engine::Impl {
         }
     }
     void setup_matmul(std::string mode, const std::string& source) {
+        (void)source;  // used only by the MPP path (absent with EGEMMA_ENABLE_MPP off, or an SDK before macOS 26)
         if (mode == "auto" && getenv("EGEMMA_MATMUL")) mode = getenv("EGEMMA_MATMUL");
         require(mode == "auto" || mode == "native" || mode == "mpp", "matmul must be auto, native or mpp");
         if (mode == "native") { mpp_status = "disabled"; return; }
         mpp_min_rows = half ? 64 : UINT32_MAX;
         if (getenv("EGEMMA_MPP_MIN_ROWS")) mpp_min_rows = uint32_t(std::stoul(getenv("EGEMMA_MPP_MIN_ROWS")));
-#ifdef EGEMMA_ENABLE_MPP
+#if defined(EGEMMA_ENABLE_MPP) && EGEMMA_HAS_METAL4_SDK
         bool supported = false;
         if (@available(macOS 26.0, *)) supported = [device supportsFamily:MTLGPUFamilyMetal4];
         bool accelerated = [device supportsFamily:MTLGPUFamilyApple10];
@@ -658,12 +727,15 @@ struct Engine::Impl {
             if (mpp_library) { use_mpp = true; mpp_status = "enabled"; }
             else mpp_status = "compile failed: " + str(error.localizedDescription);
         }
+#elif defined(EGEMMA_ENABLE_MPP)
+        mpp_status = "built with an SDK older than macOS 26 (no Metal 4)";
 #endif
         require(use_mpp || mode != "mpp", "MPP matmul unavailable: " + mpp_status);
     }
     explicit Impl(const std::string& directory,const std::string& dtype,bool profile,const std::string& matmul) : profiling(profile) {
         require(dtype=="fp32" || dtype=="fp16" || dtype=="bf16","dtype must be fp32, fp16 or bf16");
         half=dtype!="fp32"; bf16=dtype=="bf16";
+        if(const char* f=getenv("EGEMMA_TEST_FAULT")) fault=f;
         device=MTLCreateSystemDefaultDevice(); require(device!=nil,"No Metal device");
         queue=[device newCommandQueue]; require(queue!=nil,"Cannot create Metal queue");
         MTLCompileOptions* opts=[MTLCompileOptions new]; opts.mathMode=MTLMathModeSafe;
@@ -679,26 +751,32 @@ struct Engine::Impl {
         // results/eval/v1_fp16_check.json: the residual stream reaches 1.2e5 (> fp16 max).
         require(!gemma3 || !half || bf16,"EmbeddingGemma 300m (Gemma 3) activations overflow fp16; use dtype bf16 or fp32");
         // Transformer, mean Pooling, [Dense...] (Gemma 3 only), Normalize.
-        NSArray* modules=read_json(std::filesystem::path(directory)/"modules.json");
-        require([modules isKindOfClass:NSArray.class] && modules.count>=3,"Expected Transformer, mean Pooling, Normalize");
+        const std::filesystem::path root(directory);
+        NSArray* modules=as_array(read_json(root/"modules.json"),"modules.json");
+        require(modules.count>=3,"Expected Transformer, mean Pooling, Normalize");
         NSUInteger last=modules.count-1;
-        require(ends_with(str(modules[0][@"type"]),"Transformer") && ends_with(str(modules[1][@"type"]),"Pooling")
-                && ends_with(str(modules[last][@"type"]),"Normalize"),"Unsupported ST module order/type");
+        auto module=[&](NSUInteger i) { return as_dict(modules[i],"modules.json entry "+std::to_string(i)); };
+        auto type_of=[&](NSUInteger i) { return str(as_string(module(i)[@"type"],"type of modules.json entry "+std::to_string(i))); };
+        // A module's folder: relative and inside the model directory (an absolute path or .. could read any file).
+        auto path_of=[&](NSUInteger i) { return inside(root,str(as_string(module(i)[@"path"],"path of modules.json entry "+std::to_string(i))),"modules.json path"); };
+        require(ends_with(type_of(0),"Transformer") && ends_with(type_of(1),"Pooling") && ends_with(type_of(last),"Normalize"),
+                "Unsupported ST module order/type");
         for(NSUInteger i=2;i<last;++i) {
-            require(gemma3 && ends_with(str(modules[i][@"type"]),"Dense"),"Unsupported ST module " + str(modules[i][@"type"]));
-            auto dir=std::filesystem::path(directory)/str(modules[i][@"path"]);
-            NSDictionary* dense=read_json(dir/"config.json");
-            require(![dense[@"bias"] boolValue] && [dense[@"activation_function"] hasSuffix:@"Identity"],
+            require(gemma3 && ends_with(type_of(i),"Dense"),"Unsupported ST module " + type_of(i));
+            auto dir=path_of(i);
+            NSDictionary* dense=as_dict(read_json(dir/"config.json"),"Dense config");
+            id activation=dense[@"activation_function"];
+            require(!flag(dense,@"bias") && [activation isKindOfClass:NSString.class] && [activation hasSuffix:@"Identity"],
                     "Only bias-free Dense modules with identity activation are supported");
             dense_modules.push_back(dir);
         }
-        NSDictionary* pool=read_json(std::filesystem::path(directory)/str(modules[1][@"path"])/"config.json");
+        NSDictionary* pool=as_dict(read_json(path_of(1)/"config.json"),"Pooling config");
         // ST >= 5 writes pooling_mode; older configs (EmbeddingGemma 300m) set pooling_mode_mean_tokens.
-        bool mean=[pool[@"pooling_mode"] isEqual:@"mean"] || (!pool[@"pooling_mode"] && [pool[@"pooling_mode_mean_tokens"] boolValue]);
+        bool mean=[pool[@"pooling_mode"] isEqual:@"mean"] || (!pool[@"pooling_mode"] && flag(pool,@"pooling_mode_mean_tokens"));
         for(NSString* other in @[@"pooling_mode_cls_token",@"pooling_mode_max_tokens",@"pooling_mode_mean_sqrt_len_tokens",
-                                 @"pooling_mode_weightedmean_tokens",@"pooling_mode_lasttoken"]) mean=mean && ![pool[other] boolValue];
-        require(mean && [pool[@"include_prompt"] boolValue],"Only mean pooling with include_prompt=true is supported");
-        load_weights(directory); dummy=allocate(1); std::memset(dummy.buffer.contents,0,half ? 2 : 4);
+                                 @"pooling_mode_weightedmean_tokens",@"pooling_mode_lasttoken"]) mean=mean && !flag(pool,other);
+        require(mean && flag(pool,@"include_prompt"),"Only mean pooling with include_prompt=true is supported");
+        load_weights(root); dummy=allocate(1); std::memset(dummy.buffer.contents,0,half ? 2 : 4);
         if (use_mpp) for (auto name:{"mpp_t64x64","mpp_t64x32"}) pipeline(name);
         for(auto name:{"flash_r1c4d8k64","flash_r1c8d8k64","flash_r1c2d1k64","flash_r1c2d2k64","embedding","linear","linear_small","linear_t32x32s4","linear_t32x64s4","qkv_norm_rope","norm_chain","attention","rms_norm","rope","qk","softmax","pv","gelu_mul","scale","mean_pool","l2_normalize"}) pipeline(name);
         if (profiling) {
@@ -729,8 +807,23 @@ struct Engine::Impl {
         return json_string(d);
     }
 
+    // Whatever ends an encode (a result or an exception from any step), the encoder is ended and the per-call state
+    // is reset: an encoder released without endEncoding is a Metal error (it aborts under the validation layer), and
+    // the next call must not inherit a carry slot, padding, scratch mode, label or command buffer from this one.
+    struct EncodeGuard {
+        Impl& s;
+        id<MTLComputeCommandEncoder> __strong& enc;
+        ~EncodeGuard() {
+            if (enc) { [enc endEncoding]; enc = nil; }
+            s.carry_slot = -1; s.pad_from = s.pad_to = 0; s.scratch_enabled = false; s.scratch_cursor = 0;
+            s.label.clear(); s.active_cb = nil;
+        }
+    };
+
     std::vector<float> encode(const int32_t* ids,const int32_t* mask,size_t batch,size_t length,size_t dim,const std::string& directory) {
         std::lock_guard<std::mutex> lock(mutex);
+        id<MTLComputeCommandEncoder> enc = nil;
+        EncodeGuard guard{*this, enc};
         scratch_enabled = false;
         dispatch_names.clear(); dispatch_counts.clear(); waits = 0; gpu_seconds = 0; wait_seconds = 0;
         peak_allocated = device.currentAllocatedSize;
@@ -741,23 +834,27 @@ struct Engine::Impl {
         size_t rows=batch*length;
         require(rows<=UINT32_MAX/(layers.size()*std::max(ple_width,1u)) && rows<=UINT32_MAX/heads/layers[0].dim,"Input tensor indexing overflow");
         require(batch<=UINT32_MAX/heads/length/length,"Attention scores exceed indexing limit");
-        for(size_t i=0;i<rows;++i) {
-            require(ids[i]>=0 && uint32_t(ids[i])<vocab,"Token ID out of vocabulary");
-            require(mask[i]==0 || mask[i]==1,"Attention mask must contain only 0 or 1");
-        }
         pad_from=rows; pad_to=(rows+31)/32*32;
         Tensor idbuf=allocate(rows,4),maskbuf=allocate(rows,4);
         std::memcpy(idbuf.buffer.contents,ids,rows*4); std::memcpy(maskbuf.buffer.contents,mask,rows*4);
+        // Checked in the copies the GPU reads: the caller's arrays may change after the check (another thread writing
+        // a NumPy array while the GIL is released), and an unchecked token id indexes past the embedding table.
+        const int32_t* idv=static_cast<const int32_t*>(idbuf.buffer.contents);
+        const int32_t* maskv=static_cast<const int32_t*>(maskbuf.buffer.contents);
+        for(size_t i=0;i<rows;++i) {
+            require(idv[i]>=0 && uint32_t(idv[i])<vocab,"Token ID out of vocabulary");
+            require(maskv[i]==0 || maskv[i]==1,"Attention mask must contain only 0 or 1");
+        }
         uint32_t M=static_cast<uint32_t>(rows),B=static_cast<uint32_t>(batch),T=static_cast<uint32_t>(length);
         NSMutableDictionary* descriptions=[NSMutableDictionary dictionary];
         Tensor x,ple,next_h;
         // Captures require CPU access at every layer. Normal inference keeps
         // the entire graph on the GPU, with ordered reusable scratch buffers.
         bool joined = directory.empty();
-        id<MTLCommandBuffer> cb = joined ? [queue commandBuffer] : nil;
-        id<MTLComputeCommandEncoder> enc = joined ? start(cb) : nil;
+        id<MTLCommandBuffer> cb = joined ? command_buffer() : nil;
+        if (joined) enc = start(cb);
         @autoreleasepool {
-            if (!joined) { cb=[queue commandBuffer]; enc=start(cb); }
+            if (!joined) { cb=command_buffer(); enc=start(cb); }
             x=allocate(rows*hidden); float scale=rounded(std::sqrt(float(hidden)));
             ElementParams p{static_cast<uint32_t>(x.count),hidden,0,0,0,scale};
             element(enc,"embedding",{idbuf,weights.at("embed_tokens.weight"),x},p,x.count);
@@ -772,8 +869,9 @@ struct Engine::Impl {
         for(size_t i=0;i<layers.size();++i) @autoreleasepool {
             scratch_enabled = joined; scratch_cursor = 0;
             const auto& l=layers[i]; std::string p="layers."+std::to_string(i)+".";
-            if (!joined) { cb=[queue commandBuffer]; enc=start(cb); }
+            if (!joined) { cb=command_buffer(); enc=start(cb); }
             if (i == 0) next_h=norm(enc,x,hidden,p+"input_layernorm.weight");
+            if (i == 0 && fault == "encode_once") { fault.clear(); throw std::runtime_error("test fault: encode stopped with its encoder open"); }
             Tensor h=next_h, q, k, v;
             std::string flash = flash_kernel(l.dim, T);
             // The flash kernels read K transposed, which only the fused QKV
@@ -856,7 +954,7 @@ struct Engine::Impl {
         std::vector<float> result(batch*dim);
         scratch_enabled = false;
         @autoreleasepool {
-            if (!joined) { cb=[queue commandBuffer]; enc=start(cb); }
+            if (!joined) { cb=command_buffer(); enc=start(cb); }
             Tensor final=next_h,tokens=linear(enc,final,"embedding_projection",M);
             Tensor pooled=allocate(batch*output,4),out=allocate(batch*dim,4);
             PoolParams p{B,T,output,static_cast<uint32_t>(dim)};

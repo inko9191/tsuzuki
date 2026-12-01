@@ -64,6 +64,19 @@ function refusedInput(error: unknown): boolean {
   return e?.name === 'InputTooLongError' || e?.kind === 'input-too-long'
 }
 
+const UNAVAILABLE = /ECONNREFUSED|ECONNRESET|EPIPE|ETIMEDOUT|ENOTFOUND|EHOSTUNREACH|ENETUNREACH|EAI_AGAIN|UND_ERR_|fetch failed|socket|other side closed|no answer within|broke off|\bHTTP (?:429|5\d\d)\b/i
+
+/**
+ * A failure of the embedding model itself (unreachable, overloaded, timed out, aborted), not of the input it was given:
+ * an `unavailable` / `timeout` / `aborted` kind, a transport error, or HTTP 429 or 5xx.
+ */
+function unavailable(error: unknown): boolean {
+  const e = error as { name?: unknown, kind?: unknown, message?: unknown, cause?: { code?: unknown, message?: unknown } } | null
+  if (e?.kind === 'unavailable' || e?.kind === 'timeout' || e?.kind === 'aborted') return true
+  if (e?.name === 'TimeoutError' || e?.name === 'AbortError') return true
+  return UNAVAILABLE.test(`${String(e?.message ?? error)} ${String(e?.cause?.code ?? '')} ${String(e?.cause?.message ?? '')}`)
+}
+
 export interface MemoryOptions {
   /** Close a segment once its messages reach about this many tokens (benchmarks' median session: ~2.4k). */
   segmentTokens: number
@@ -140,9 +153,14 @@ const ISO = /^(\d{4})-(\d{2})-(\d{2})(?:T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+
 export function parseBefore(value: string): number | null {
   const m = ISO.exec(value.trim())
   if (!m) return null
+  const [year, month, day] = [+m[1]!, +m[2]!, +m[3]!]
+  // A day the calendar does not have (2026-02-30) is refused, with a time too: `Date.parse` rolled it over to March 2.
+  const calendar = new Date(0)
+  calendar.setUTCFullYear(year, month - 1, day)
+  if (calendar.getUTCFullYear() !== year || calendar.getUTCMonth() !== month - 1 || calendar.getUTCDate() !== day) return null
   if (value.trim().length === 10) {
-    const d = new Date(+m[1]!, +m[2]! - 1, +m[3]!)
-    return d.getFullYear() === +m[1]! && d.getMonth() === +m[2]! - 1 && d.getDate() === +m[3]! ? d.getTime() : null
+    const d = new Date(year, month - 1, day)
+    return d.getFullYear() === year && d.getMonth() === month - 1 && d.getDate() === day ? d.getTime() : null
   }
   const ms = Date.parse(value.trim())
   return Number.isNaN(ms) ? null : ms
@@ -226,6 +244,10 @@ export class Memory {
   private ranked: RankIndex | null = null
   /** Store generation the caches were read at (a forget in any connection bumps it). */
   private generation = -1
+  /** SQLite's `data_version` the caches were read at: it changes when another connection (process) writes the file. */
+  private dataVersion = -1
+  /** Facts and update links as `retrieve` uses them (null inside: no links), kept until facts or links change. */
+  private versions: { index: p.VersionIndex | null } | null = null
   private draining: Promise<void> | null = null
   private backfilling: Promise<number> | null = null
   private backfillAgain = false
@@ -253,15 +275,20 @@ export class Memory {
     return { id: t.id, session: t.session, pos: t.pos, date: t.date, text: clip(t.text, tokens) }
   }
 
-  /** Drops the caches when a forget ran since they were read (here or in another process sharing the file). */
+  /**
+   * Drops the caches when a forget ran since they were read (here or in another process sharing the file), or another
+   * process wrote to the file at all (its captures, vectors and facts are not in this process's caches).
+   */
   private refresh(): void {
-    const g = this.store.generation()
-    if (g === this.generation) return
+    const g = this.store.generation(), v = this.store.dataVersion()
+    if (g === this.generation && v === this.dataVersion) return
     this.generation = g
+    this.dataVersion = v
     this.unitCache = null
     this.turnCache = null
     this.turnById = null
     this.ranked = null
+    this.versions = null
   }
 
   private allTurns(): StoredTurn[] {
@@ -338,16 +365,22 @@ export class Memory {
     await this.index([this.windowOf(turn)])
   }
 
-  /** Embeds and stores units not stored yet. A single unit's embedding error is thrown (capture reports it). */
-  private async index(units: readonly p.Unit[]): Promise<void> {
+  /**
+   * Embeds and stores units not stored yet. A single unit's embedding error is thrown (capture reports it), unless
+   * `tolerant`: then a unit the embedder refuses is skipped (as in a batch), and only a model that is down throws.
+   */
+  private async index(units: readonly p.Unit[], tolerant = false): Promise<void> {
     const fresh = units.filter(u => !this.store.hasUnit(u.id))
     if (!fresh.length) return
-    const vectors = fresh.length === 1 ? await this.embed([fresh[0]!.text], 'document') : await this.embedDocuments(fresh)
+    const vectors = fresh.length === 1 && !tolerant ? await this.embed([fresh[0]!.text], 'document') : await this.embedDocuments(fresh)
+    if (this.closed) return  // the store may be closing: nothing is written after close()
     const model = this.embedder.model()
     this.refresh()
     fresh.forEach((u, k) => {
       const vector = vectors[k]
       if (!vector || !this.storable(u)) return
+      // Stored meanwhile by another call (a capture's window and a backfill): kept once, never twice in the caches.
+      if (this.store.hasUnit(u.id)) return
       const stored = { ...u, vector, model }
       this.store.addUnit(stored)
       this.unitCache?.push(stored)
@@ -388,6 +421,9 @@ export class Memory {
         try {
           out.push((await this.embed([u.text], 'document', undefined, false))[0]!)
         } catch (e) {
+          // Closing, or the model going down while the units are tried one by one, says nothing about this unit: it is
+          // not marked refused (it would be put last, and logged as refused, by every later backfill).
+          if (this.closed || (!refusedInput(e) && unavailable(e))) throw e
           out.push(null)
           this.refuse(u, e)
         }
@@ -545,19 +581,23 @@ export class Memory {
       }
     }
     for (const u of p.factUnits(this.store.facts())) if (indexed.get(u.id) !== u.text) missing.push(u)
-    // Units the embedder refused before go last, in batches of their own, so they do not fail the others' batches.
-    const order = [...missing.filter(u => !this.refused.has(u.id)), ...missing.filter(u => this.refused.has(u.id))]
+    // Units the embedder refused before go last, in batches of their own (never in a batch with other units), so they
+    // do not fail the others' batches.
+    const groups = [missing.filter(u => !this.refused.has(u.id)), missing.filter(u => this.refused.has(u.id))]
     let stored = 0
     try {
-      for (let k = 0; k < order.length; k += batch) {
-        const part = order.slice(k, k + batch)
-        const vectors = await this.embedDocuments(part)
-        part.forEach((u, j) => {
-          const vector = vectors[j]
-          if (!vector || !this.storable(u)) return  // refused, or forgotten while it was being embedded
-          this.store.addUnit({ ...u, vector, model })
-          stored++
-        })
+      for (const group of groups) {
+        for (let k = 0; k < group.length; k += batch) {
+          const part = group.slice(k, k + batch)
+          const vectors = await this.embedDocuments(part)
+          if (this.closed) return stored  // closing: the store must not be written any more
+          part.forEach((u, j) => {
+            const vector = vectors[j]
+            if (!vector || !this.storable(u)) return  // refused, or forgotten while it was being embedded
+            this.store.addUnit({ ...u, vector, model })
+            stored++
+          })
+        }
       }
     } finally {
       // Read again only after a write (new or replaced vectors, also when a later batch failed): the backfill every
@@ -567,6 +607,7 @@ export class Memory {
         this.ranked = null
       }
     }
+    if (this.closed) return stored
     if (this.store.retryCompact()) this.log('info', 'store file rewritten after an earlier forget')
     return stored
   }
@@ -593,10 +634,12 @@ export class Memory {
     return { ...segment, status: 'pending' }
   }
 
-  /** Closes every open segment (shutdown, or an explicit flush). */
+  /**
+   * Closes every open segment (shutdown, or an explicit flush). Only sessions with messages after their last segment
+   * are visited, found in SQL (before, every stored message was read into memory for this, at every shutdown).
+   */
   closeAll(): void {
-    const sessions = new Set(this.store.turns().map(t => t.session))
-    for (const s of sessions) this.maybeCloseSegment(s, true)
+    for (const s of this.store.openSessions()) this.maybeCloseSegment(s, true)
   }
 
   /**
@@ -612,6 +655,7 @@ export class Memory {
         const generation = this.store.generation()
         for (const segment of this.store.pendingSegments(this.options.maxAttempts)) {
           if (this.closed || signal?.aborted || this.store.generation() !== generation || await shouldYield()) break
+          if (this.closed) break  // closed while `shouldYield` was awaited
           if (!await this.extract(segment, signal)) break
         }
       })()
@@ -661,8 +705,20 @@ export class Memory {
     const byLocal = new Map(members.map(t => [local(t), t.id] as const))
     const facts = parsed.map(f => ({ fact: f.fact, turns: f.turns.map(id => byLocal.get(id)!) }))
     if (!this.store.finishSegment(segment.id, facts, undefined, this.options.maxAttempts)) return true
-    await this.index(p.factUnits(new Map([[segment.id, facts]])))
+    this.versions = null  // facts changed
     this.log('info', `extracted ${facts.length} facts from ${segment.id}`)
+    // The facts are stored; their vectors can come later (backfill embeds what is missing). An embedding model that is
+    // down, or one fact it refuses, must not end the drain (before, it threw out of drain() and the next segments
+    // waited for the next tick).
+    try {
+      await this.index(p.factUnits(new Map([[segment.id, facts]])), true)
+    } catch (error) {
+      if (this.closed || signal?.aborted) return false
+      if (!(error instanceof EmbeddingUnavailableError || error instanceof EmbeddingTimeoutError)) {
+        this.log('warn', `facts of ${segment.id} are stored but not indexed yet: ${describe(error)}`)
+      }
+    }
+    if (this.closed || signal?.aborted) return false
     if (this.options.updateLinks && facts.length) await this.link(segment.id, signal)
     return true
   }
@@ -676,23 +732,34 @@ export class Memory {
     return p.factTable(order.map(([id]) => ({ session: id, date: dates.get(id)!, facts: facts.get(id)! })))
   }
 
-  /** One update check: this segment's facts against the most similar facts of earlier segments. */
+  /**
+   * One update check: this segment's facts against the most similar facts of earlier segments. Only vectors of the
+   * current embedding model (and its dimension) are compared; facts without one are left out of the check, not the
+   * whole check (before, one earlier fact not indexed skipped it). A forget while the model answers discards the
+   * answer: its labels may name facts that are gone, or other facts now stored under the same keys.
+   */
   private async link(segmentId: string, signal?: AbortSignal): Promise<void> {
+    const generation = this.store.generation()
     const rows = this.factRows()
-    const fresh = rows.filter(r => r.session === segmentId)
+    const model = this.embedder.model()
+    const units = this.allUnits().filter(u => u.set === 'fact' && u.model === model)
+    const dims = units.find(u => u.session === segmentId)?.vector.length
+    if (dims === undefined) return this.log('warn', `update check skipped for ${segmentId}: its facts are not indexed`)
+    const vectors = new Map(units.filter(u => u.vector.length === dims).map(u => [u.id.slice('fact|'.length), u.vector] as const))
+    const fresh = rows.filter(r => r.session === segmentId && vectors.has(r.key))
     if (!fresh.length) return
-    const earlier = rows.filter(r => r.rank < fresh[0]!.rank)
-    const vectors = new Map(this.allUnits().filter(u => u.set === 'fact').map(u => [u.id.slice('fact|'.length), u.vector] as const))
-    if ([...fresh, ...earlier].some(r => !vectors.has(r.key))) return this.log('warn', `update check skipped for ${segmentId}: facts not indexed`)
+    const earlier = rows.filter(r => r.rank < fresh[0]!.rank && vectors.has(r.key))
     const job = p.updateJob(fresh, earlier, vectors)
     if (!job) return
     const messages = p.updateMessages(job, new Map(rows.map(r => [r.key, r] as const)))
     for (let attempt = 1; ; attempt++) {
       try {
         const reply = await this.complete(messages, { maxTokens: p.UPDATE.maxTokens, schema: p.UPDATE.schema, name: 'updates', signal })
-        if (this.closed) return
+        if (this.closed || signal?.aborted) return
+        if (this.store.generation() !== generation) return this.log('info', `update check for ${segmentId} dropped: memory was forgotten meanwhile`)
         const links = p.parseUpdates(reply, job) ?? []
         this.store.addLinks(links)
+        if (links.length) this.versions = null
         if (links.length) this.log('info', `${links.length} facts outdated by ${segmentId}`)
         return
       } catch (error) {
@@ -701,12 +768,24 @@ export class Memory {
         // (before 2026-10-25 a dropped connection lost the check; 11% of them in a 5,000-session build).
         if ((error as Error).name === 'ChatUnavailableError' && attempt < LINK_ATTEMPTS) {
           await new Promise(resolve => setTimeout(resolve, LINK_RETRY_MS * attempt))
+          if (this.closed || signal?.aborted) return
           continue
         }
         this.log('warn', `update check failed for ${segmentId}: ${String(error)}`)
         return
       }
     }
+  }
+
+  /** `versioned`'s index of facts and links (null: no links, nothing to version), kept until they change. */
+  private versionIndex(): p.VersionIndex | null {
+    this.refresh()
+    if (!this.versions) {
+      // Without links there is nothing to version: the fact table (every fact of every segment) is not built at all.
+      const links = this.store.links()
+      this.versions = { index: links.length ? p.versionIndex(this.factRows(), links) : null }
+    }
+    return this.versions.index
   }
 
   // -- retrieval ---------------------------------------------------------------------------
@@ -780,25 +859,37 @@ export class Memory {
       const t = known.get(id)
       return !!t && !excludedSessions.has(t.session) && !options.inContext?.({ id: t.id, session: t.session })
     }
-    const { order: fused, best: similarity } = index.rank(qv!, u => u.turns.some(returnable))
+    // Only units that can be returned are ranked, so the pool of each set is not filled with the current conversation
+    // and the gate sees the best of them all (see `RankIndex.rank`). With nothing excluded every unit can be returned.
+    const exclusions = excludedSessions.size > 0 || options.inContext !== undefined
+    const { order: fused, best: similarity } = index.rank(qv!, exclusions ? u => u.turns.some(returnable) : undefined)
     let order = p.distinct(fused.map(([i]) => i), kept)
-    if (options.minSimilarity && similarity < options.minSimilarity) {
+    // Also when the similarity is not a number (no returnable unit: -Infinity; a broken vector: NaN).
+    if (options.minSimilarity && !(similarity >= options.minSimilarity)) {
       return { text: '', ids: [], reranked: false, candidates: order.length, similarity, gated: true }
     }
     let reranked = false
     if (options.rerank && this.chat && order.length) {
       const limit = AbortSignal.timeout(this.options.rerankTimeoutMs)
       let silent = false
+      // `close()` stops the reachability check too, not only the rerank itself.
+      const probe = linkedSignal([this.closing.signal, options.signal])
       try {
-        if (this.chat.reachable && !await this.chat.reachable(options.signal)) {
-          silent = true
-          throw new Error('the chat server does not answer (GET /models)')
+        try {
+          if (this.chat.reachable && !await this.chat.reachable(probe.signal)) {
+            silent = true
+            throw new Error('the chat server does not answer (GET /models)')
+          }
+        } finally {
+          probe.release()
         }
         const reply = await this.complete(p.rerankMessages(query, order, kept, this.rerankTurns(order, kept)),
           { maxTokens: p.PROMPTS.rerank.maxTokens, schema: p.PROMPTS.rerank.schema, name: 'rerank',
             signal: AbortSignal.any([limit, ...options.signal ? [options.signal] : []]) })
-        order = p.distinct(p.rerankedOrder(order, p.parseRerank(reply, Math.min(order.length, p.RERANK_CANDIDATES))), kept)
-        reranked = true
+        const parsed = p.parseRerank(reply, Math.min(order.length, p.RERANK_CANDIDATES))
+        order = p.distinct(p.rerankedOrder(order, parsed), kept)
+        // An answer that is not the expected JSON leaves the dense order: that is not a rerank.
+        reranked = parsed !== null
       } catch (error) {
         if (options.signal?.aborted || this.closed) throw error
         const why = limit.aborted ? `no answer within ${this.options.rerankTimeoutMs} ms` : describe(error)
@@ -809,9 +900,8 @@ export class Memory {
       }
     }
     const raw = p.rawIds(order, kept)
-    const { order: ranked, notes } = this.options.updateLinks
-      ? p.versioned(raw, this.factRows(), this.store.links())
-      : { order: raw, notes: new Map<string, string[]>() }
+    const versions = this.options.updateLinks ? this.versionIndex() : null
+    const { order: ranked, notes } = versions ? p.versionedWith(raw, versions) : { order: raw, notes: new Map<string, string[]>() }
     // Read after the last await: a message forgotten meanwhile has no text to return.
     const turns = this.turnIndex()
     const excluded = new Set(options.excludeSessions ?? [])

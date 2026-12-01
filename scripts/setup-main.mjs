@@ -11,14 +11,15 @@
 // What it says is in setup-text.mjs (English and Japanese); the parts that can be tested on their own in setup-lib.mjs.
 import { spawn, spawnSync } from 'node:child_process'
 import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
-import { chmodSync, createReadStream, createWriteStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
+import { chmodSync, closeSync, createReadStream, existsSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync,
   realpathSync, renameSync, rmSync, statfsSync, statSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
 import { homedir, platform, tmpdir } from 'node:os'
 import { delimiter, dirname, join, resolve } from 'node:path'
 import { createInterface } from 'node:readline/promises'
 import { fileURLToPath } from 'node:url'
-import { ISSUE_URL, REPO_URL, autostartPlan, changesSince, formatReport, labeled, language, listDevices, machine, parseTarget, stableNode } from './setup-lib.mjs'
+import { DownloadError, ISSUE_URL, REPO_URL, autostartPlan, changesSince, fetchToPart, formatReport, hermesInstalls, labeled, language,
+  listDevices, machine, parseAutostart, parseTarget, pollUntil, refreshPlugin, stableNode, withNodeOnPath } from './setup-lib.mjs'
 import { TEXT } from './setup-text.mjs'
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -44,7 +45,12 @@ const FLAGS = ['quick', 'no-facts', 'yes', 'skip-build', 'skip-check', 'start', 
 const early = []  // problems found before the language is known
 for (let i = 0; i < argv.length; i++) {
   const m = /^--([a-z-]+)(?:=(.*))?$/.exec(argv[i])
-  if (m?.[1] === 'autostart') { opts.autostart = m[2] === 'off' ? 'off' : 'on'; continue }
+  if (m?.[1] === 'autostart') {
+    // Only on and off: a typo (--autostart=of) was taken for "on".
+    opts.autostart = parseAutostart(m[2])
+    if (!opts.autostart) early.push(['autostartInvalid', m[2]])
+    continue
+  }
   if (!m || !(VALUED.includes(m[1]) || FLAGS.includes(m[1]))) { early.push(['unknownArg', argv[i]]); continue }
   const [, key, inline] = m
   opts[key] = VALUED.includes(key) ? (inline ?? argv[++i]) : true
@@ -150,7 +156,8 @@ async function choosePlan(dir) {
 /** Runs a command quietly; its output is shown only when it fails. */
 function run(command, args, cwd, label) {
   process.stdout.write(`  ${label}... `)
-  const env = { ...process.env, npm_config_update_notifier: 'false' }
+  // This node first on PATH: npx and the build use it (not an older node found first, which may fail to build).
+  const env = withNodeOnPath({ ...process.env, npm_config_update_notifier: 'false' })
   // npx is a .cmd on Windows: run it through cmd.exe with a fixed command line (these arguments contain no spaces).
   const r = WIN
     ? spawnSync('cmd.exe', ['/d', '/s', '/c', [command, ...args].join(' ')], { cwd, env, encoding: 'utf8', maxBuffer: 64 << 20 })
@@ -229,34 +236,22 @@ async function download(model, dir) {
     return path
   }
   const part = `${path}.part`
-  let have = existsSync(part) ? statSync(part).size : 0
-  if (have < model.size) {
-    const need = model.size - have + 100e6
+  const have = existsSync(part) ? statSync(part).size : 0
+  if (have !== model.size) {
+    const need = model.size - Math.min(have, model.size) + 100e6
     const free = freeBytes(dir)
     if (free < need) throw new SetupError(T.diskFull(dir, need, free))
     const started = Date.now()
-    const controller = new AbortController()
-    let stall = setTimeout(() => controller.abort(), 60_000)
+    let last = 0
     try {
-      const response = await fetch(model.url, { headers: have ? { Range: `bytes=${have}-` } : {}, redirect: 'follow', signal: controller.signal })
-      if (!(response.ok || response.status === 206)) throw new SetupError(T.httpFailed(response.status, model.url))
-      if (have && response.status !== 206) have = 0  // the server sent the whole file again
-      const out = createWriteStream(part, { flags: have ? 'a' : 'w' })
-      let got = have, last = 0
-      for await (const chunk of response.body) {
-        clearTimeout(stall)
-        stall = setTimeout(() => controller.abort(), 60_000)  // no data for a minute: give up (running setup again resumes)
-        if (!out.write(chunk)) await new Promise(r => out.once('drain', r))
-        got += chunk.length
+      // Resumes a .part left by an earlier run; one that ends early is kept for the next run (see fetchToPart).
+      await fetchToPart({ url: model.url, part, size: model.size, onProgress: got => {
         if (Date.now() - last > 1000) { process.stdout.write(`\r  ${model.file}: ${mb(got)} / ${mb(model.size)}   `); last = Date.now() }
-      }
-      await new Promise((r, j) => { out.once('error', j); out.end(r) })
+      } })
       passed(`downloaded ${model.file}`, started)
     } catch (error) {
-      if (error instanceof SetupError) throw error
-      throw new SetupError(T.downloadStopped(model.file, error.cause?.code ?? error.message))
-    } finally {
-      clearTimeout(stall)
+      if (error instanceof DownloadError && error.status) throw new SetupError(T.httpFailed(error.status, model.url))
+      throw new SetupError(T.downloadStopped(model.file, error.message))
     }
   }
   process.stdout.write(`\r${T.checking(model.file, model.size)}                \n`)
@@ -451,30 +446,53 @@ async function waitUp(config) {
   return false
 }
 
-/** Starts the memory server of CONFIG in the background (left running), unless it is running already. */
-async function startServer() {
+/**
+ * Starts the memory server of CONFIG in the background (left running). One that runs already is left as it is, or with
+ * `restart` stopped and started again, so it reads the config just written (a sidecar reads it only when it starts).
+ */
+async function startServer({ restart = false } = {}) {
   const config = savedConfig()
-  if (await health(config)) return say(T.running(config.port))
+  if (await health(config)) {
+    if (!restart) return say(T.running(config.port))
+    say(T.restartingSettings)
+    if (!await stopServer(true)) throw new SetupError(T.portTaken(config.port, CONFIG))
+  }
   if (await listener(config) !== 'none') throw new SetupError(T.portTaken(config.port, CONFIG))
   const log = openSync(join(HOME_DIR, 'sidecar.log'), 'a', 0o600)
-  spawn(process.execPath, [SERVER_JS, '--config', CONFIG], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
+  try {
+    spawn(process.execPath, [SERVER_JS, '--config', CONFIG], { detached: true, stdio: ['ignore', log, log], windowsHide: true }).unref()
+  } finally {
+    closeSync(log)  // the server has its own copy
+  }
   if (!await waitUp(config)) throw new SetupError(T.didNotStart(join(HOME_DIR, 'sidecar.log')))
   say(T.runningBg(config.port))
 }
 
-/** Stops the memory server of CONFIG (the one --start, a login item or an MCP client started). */
-async function stopServer(quiet = false) {
-  if (!existsSync(CONFIG)) return
-  const config = JSON.parse(readFileSync(CONFIG, 'utf8'))
+/**
+ * Stops the memory server of `path` (CONFIG: the one --start, a login item or an MCP client started). True when it is
+ * gone (or was not running); false, after saying so, when it still answers 5 seconds later (before, it said "stopped").
+ */
+async function stopServer(quiet = false, path = CONFIG) {
+  if (!existsSync(path)) return true
+  const config = JSON.parse(readFileSync(path, 'utf8'))
   const h = await health(config, { legacy: true })
-  if (!h?.pid) return quiet ? undefined : say(T.notRunning)
+  if (!h?.pid) {
+    if (!quiet) say(T.notRunning)
+    return true
+  }
   try {
     process.kill(h.pid)
-    for (let i = 0; i < 20 && await listener(config) !== 'none'; i++) await new Promise(r => setTimeout(r, 250))
-    if (!quiet) say(T.stopped)
   } catch (error) {
     say(T.couldNotStop(h.pid, error.message))
+    return false
   }
+  const gone = await pollUntil(async () => await listener(config) === 'none', { tries: 21, intervalMs: 250 }) === 'ok'
+  if (!gone) {
+    say(`  ✗ ${T.stillRunning(h.pid, config.port)}`)
+    return false
+  }
+  if (!quiet) say(T.stopped)
+  return h.pid
 }
 
 function stopServers() {
@@ -483,7 +501,9 @@ function stopServers() {
     const r = spawnSync('powershell.exe', ['-NoProfile', '-Command',
       "Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -match '--alias tsuzuki-(embeddinggemma|chat)' } | "
       + 'ForEach-Object { Stop-Process -Id $_.ProcessId -Force; $_.ProcessId }'], { encoding: 'utf8' })
-    say(r.stdout.trim() ? T.stoppedLlama : T.noLlama)
+    // powershell.exe that cannot start leaves no stdout at all.
+    if (r.error) say(T.couldNotStop('llama-server', r.error.message))
+    else say((r.stdout ?? '').trim() ? T.stoppedLlama : T.noLlama)
   } else {
     const r = spawnSync('pkill', ['-f', '--', '--alias tsuzuki-(embeddinggemma|chat)'])
     say(r.status === 0 ? T.stoppedLlama : T.noLlama)
@@ -500,10 +520,12 @@ async function autostart(mode) {
     for (const [cmd, args] of plan.off) spawnSync(cmd, args, { encoding: 'utf8', windowsHide: true })
     rmSync(plan.path, { force: true })
     if (plan.kind === 'systemd') spawnSync('systemctl', ['--user', 'daemon-reload'], { encoding: 'utf8' })
+    // launchd and systemd stop the server with the login item; the Startup folder only starts it, so it is stopped here.
+    if (plan.kind === 'startup') await stopServer(true)
     return say(T.autostartOff(plan.path))
   }
   // The login item starts the server itself; one started by hand would hold the port.
-  await stopServer(true)
+  if (!await stopServer(true)) throw new SetupError(T.portTaken(config.port, CONFIG))
   mkdirSync(dirname(plan.path), { recursive: true })
   writeFileSync(plan.path, plan.encoding === 'utf16le' ? Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(plan.content, 'utf16le')])
     : plan.content, { mode: 0o644 })
@@ -536,7 +558,8 @@ async function check(config, withFacts) {
     proxy: withFacts ? { enabled: true, port: proxyPort, upstream: chatUrl, apiKey: '' } : { ...config.proxy, enabled: false } })
   const started = Date.now()
   const child = spawn(process.execPath, [SERVER_JS, '--config', join(dir, 'config.json')], { stdio: ['ignore', 'pipe', 'pipe'] })
-  const exited = new Promise(r => child.once('exit', r))
+  let ended = false
+  const exited = new Promise(r => child.once('exit', code => { ended = true; r(code) }))
   let output = ''
   child.stdout.on('data', d => { output += d })
   child.stderr.on('data', d => { output += d })
@@ -545,11 +568,10 @@ async function check(config, withFacts) {
       headers: { authorization: `Bearer ${token}`, ...(body ? { 'content-type': 'application/json' } : {}) }, body: body ? JSON.stringify(body) : undefined })
     return r.json()
   }
+  // A server that exits (a bad config, a port taken) is reported at once with its output, not after the whole wait.
   const waitFor = async (test, limit, what, hint) => {
-    for (let i = 0; i < limit; i++) {
-      try { if (await test()) return } catch { /* not up yet */ }
-      await new Promise(r => setTimeout(r, 1000))
-    }
+    const result = await pollUntil(test, { tries: limit, intervalMs: 1000, exited: () => ended })
+    if (result === 'ok') return
     throw new SetupError(T.timedOut(what, limit, output.slice(-2000), hint))
   }
   try {
@@ -585,7 +607,11 @@ async function check(config, withFacts) {
     }
   } finally {
     child.kill()
-    await Promise.race([exited, new Promise(r => setTimeout(r, 5000))])
+    // One that does not stop in 5 s is killed: it would keep its port, its llama-servers' clients and the temp folder.
+    if (!ended && await Promise.race([exited.then(() => true), new Promise(r => setTimeout(() => r(false), 5000))]) === false) {
+      child.kill('SIGKILL')
+      await Promise.race([exited, new Promise(r => setTimeout(r, 2000))])
+    }
     try { rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 500 }) } catch { /* a leftover temp folder is harmless */ }
   }
 }
@@ -648,13 +674,49 @@ async function update() {
   if (existsSync(CONFIG)) {
     const wasRunning = await health(JSON.parse(readFileSync(CONFIG, 'utf8')), { legacy: true })
     if (existsSync(loginPlan().path)) { say(T.restarting); await autostart('on') }
-    else if (wasRunning) { say(T.restarting); await stopServer(true); await startServer() }
+    else if (wasRunning) {
+      say(T.restarting)
+      if (!await stopServer(true)) throw new SetupError(T.portTaken(JSON.parse(readFileSync(CONFIG, 'utf8')).port, CONFIG))
+      await startServer()
+    }
   }
+  await updateHermes()
   say(`\n${T.updated(VERSION, now)}`)
   const log = join(ROOT, 'CHANGELOG.md')
   const changes = existsSync(log) ? changesSince(readFileSync(log, 'utf8'), VERSION) : []
   if (changes.length) say(`\n${T.whatsNew}\n\n${changes.join('\n\n')}`)
   say(`\n${T.restartHosts}`)
+}
+
+/**
+ * Hermes profiles with tsuzuki: the copy of the plugin the installer put in each is replaced by this version's (Hermes
+ * loads that copy, not this repository), and a memory server of a profile that is running is stopped: it runs the old
+ * code until it restarts, and Hermes starts it again (the new version) when it needs it.
+ */
+async function updateHermes() {
+  const home = hermesHome()
+  if (!existsSync(home)) return
+  for (const p of hermesInstalls(home)) {
+    if (p.plugin && refreshPlugin(join(ROOT, 'integrations/hermes/tsuzuki'), p.plugin).length) say(T.hermesPluginUpdated(p.plugin))
+    if (p.config) {
+      const pid = await stopServer(true, p.config).catch(() => false)
+      if (typeof pid === 'number') say(T.hermesSidecarStopped(p.name, pid))
+    }
+  }
+}
+
+/** After the setup changed `result.config`: a server of it that runs is restarted (or, for Hermes, stopped) to read it. */
+async function applySettings(target, result) {
+  if (target === 'chat') return  // started (again) below, after the check
+  if (target === 'hermes') {
+    const pid = await stopServer(true, join(dirname(result.configYaml), 'tsuzuki', 'config.json'))
+    if (typeof pid === 'number') say(T.hermesSidecarStopped(dirname(result.configYaml), pid))
+    return
+  }
+  if (await health(result.config)) {
+    if (existsSync(loginPlan().path)) await autostart('on')
+    else await startServer({ restart: true })
+  }
 }
 
 // -- the report -----------------------------------------------------------------------------------------
@@ -675,8 +737,10 @@ function printReport() {
 // -- main ------------------------------------------------------------------------------------------
 async function main() {
   if (opts.stop) {
-    await stopServer()
-    return stopServers()
+    const stopped = await stopServer()
+    stopServers()
+    if (!stopped) process.exitCode = 1
+    return
   }
   if (opts.start) return startServer()
   if (opts.autostart && !opts.for) return autostart(opts.autostart)
@@ -694,12 +758,14 @@ async function main() {
     : target === 'mcp' ? await forApp(llama, files, T.mcpStep)
       : target === 'chat' ? await forChat(llama, files) : await forApp(llama, files)
   if (!opts['skip-check']) await check(result.config, Boolean(files.facts))
+  // Setup run again (--quick, then full; another --upstream): a server already running still has the old settings.
+  await applySettings(target, result)
   let atLogin = false
   if (target === 'chat') {
     step(T.startStep)
     atLogin = opts.autostart === 'on' || (!opts.autostart && !YES && await confirm(T.autostartQ, T.whatAutostart))
     if (atLogin) await autostart('on')
-    else await startServer()
+    else await startServer({ restart: true })
   }
   step(T.doneStep)
   const node = nodeCommand()

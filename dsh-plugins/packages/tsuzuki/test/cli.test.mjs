@@ -131,3 +131,46 @@ test('cli: printed text has no control characters; imports go in requests of bou
   for (const part of parts) assert.ok(Buffer.byteLength(JSON.stringify(part)) <= 4 * 2 ** 20 + 300_000)
   assert.ok(parts[0][0].text.endsWith(' […]') && parts[0][0].text.length < long.length, 'a message too long to keep whole is cut')
 })
+
+// -- 2026-12 audit: --config without a path, private exports, one flush per import ---------------------------------------
+
+/** A sidecar stand-in that records what is posted. */
+function recorder(answers = {}) {
+  const posted = []
+  return { posted, sidecar: {
+    post: async (path, body) => { posted.push({ path, body }); return answers[path] ?? { stored: 1, ok: true, turns: 0, facts: 0, sessions: [], messages: [] } },
+    health: async () => null,
+  } }
+}
+
+test('cli: --config without a path is an error (exit 2), never the default memory; nothing is deleted', async () => {
+  for (const args of [['--config'], ['forget', '--all', '--yes', '--config'], ['--config=', 'forget', '--all', '--yes'],
+    ['--config', '--yes', 'forget', '--all']]) {
+    const { posted, sidecar } = recorder()
+    const c = capture()
+    assert.equal(await run(['--lang', 'en', ...args], { sidecar, io: c.io }), 2, args.join(' '))
+    assert.match(c.err.join('\n'), /--config needs the path/)
+    assert.deepEqual(posted, [], 'nothing was asked of any memory')
+  }
+})
+
+test('cli: export makes the file private even when it existed; import flushes once, for its conversations only', async () => {
+  const { chmodSync: chmod, statSync } = await import('node:fs')
+  const dir = mkdtempSync(join(tmpdir(), 'cli-'))
+  const out = join(dir, 'backup.jsonl')
+  writeFileSync(out, 'old\n', { mode: 0o644 })
+  if (process.platform !== 'win32') chmod(out, 0o644)
+  const { sidecar } = recorder({ '/v1/memory/sessions': { sessions: [{ session: 's', first: 1 }] },
+    '/v1/memory/session': { messages: [{ id: 'a', role: 'user', text: 'hi', at: 1 }] } })
+  assert.equal(await run(['--lang', 'en', 'export', out], { sidecar, io: capture().io }), 0)
+  assert.equal(readFileSync(out, 'utf8'), '{"session":"s","id":"a","role":"user","text":"hi","at":1}\n')
+  if (process.platform !== 'win32') assert.equal(statSync(out).mode & 0o777, 0o600)
+
+  const both = join(dir, 'conversations.json')
+  writeFileSync(both, JSON.stringify([...chatgptExport(), ...claudeExport()]))
+  const imported = recorder()
+  assert.equal(await run(['--lang', 'en', 'import', both], { sidecar: imported.sidecar, io: capture().io }), 0)
+  const paths = imported.posted.map(p => p.path)
+  assert.deepEqual(paths, ['/v1/memory/messages', '/v1/memory/messages', '/v1/memory/flush'])
+  assert.deepEqual(imported.posted.at(-1).body, { sessions: ['chatgpt-conv-1', 'claude-c-1'] })
+})

@@ -127,12 +127,16 @@ export const MAX_BODY_BYTES = 8 * 1024 * 1024
 class TooLarge extends Error {}
 
 async function body(req: IncomingMessage): Promise<Record<string, unknown>> {
-  let raw = '', size = 0
+  // Decoded once at the end: a multi-byte character split between two chunks (`raw += chunk` decoded each chunk on its
+  // own) became two U+FFFD characters in the stored message.
+  const chunks: Buffer[] = []
+  let size = 0
   for await (const chunk of req) {
     size += (chunk as Buffer).length
     if (size > MAX_BODY_BYTES) throw new TooLarge(`the body is larger than ${MAX_BODY_BYTES} bytes`)
-    raw += chunk
+    chunks.push(chunk as Buffer)
   }
+  const raw = Buffer.concat(chunks).toString('utf8')
   if (!raw) return {}
   let value: unknown
   try {
@@ -158,8 +162,26 @@ function abortable<T>(promise: Promise<T>, signal: AbortSignal | undefined): Pro
 const sleep = (ms: number, signal?: AbortSignal) => abortable(new Promise<void>(r => setTimeout(r, ms)), signal)
 
 function send(res: ServerResponse, status: number, value: unknown): void {
+  if (res.headersSent || res.destroyed) return
   res.writeHead(status, { 'content-type': 'application/json' })
   res.end(JSON.stringify(value))
+}
+
+/**
+ * The request's URL, or null when it cannot be parsed (`GET // HTTP/1.1` makes `new URL` throw; in a request handler
+ * that is not awaited, the exception ended the process).
+ */
+export function requestUrl(req: IncomingMessage): URL | null {
+  try {
+    return new URL(req.url ?? '/', 'http://localhost')
+  } catch {
+    return null
+  }
+}
+
+/** A plain object (not null, not an array): what a message or a JSON body must be. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value)
 }
 
 /**
@@ -191,10 +213,20 @@ export class EngineServer {
   }
 
   /**
-   * Resolves once the server reports `ready` with this model; starts it when nothing answers. `signal` only stops the
-   * caller's wait: a start in progress goes on, so the next call finds the server ready.
+   * Forgets that the server answered: the next `ensure()` asks it again (and starts it when it is gone) instead of
+   * trusting the last answer for 5 s. Called after a request to it failed: the server may have crashed or been stopped.
    */
-  ensure(signal?: AbortSignal): Promise<void> {
+  invalidate(): void {
+    this.checked = 0
+  }
+
+  /**
+   * Resolves once the server reports `ready` with this model; starts it when nothing answers. `signal` only stops the
+   * caller's wait: a start in progress goes on, so the next call finds the server ready. `force`: ask the server even
+   * when it answered within the last 5 s.
+   */
+  ensure(signal?: AbortSignal, force = false): Promise<void> {
+    if (force) this.invalidate()
     if (Date.now() - this.checked < 5000) return Promise.resolve()
     if (!this.starting) {
       const run = this.start()
@@ -277,19 +309,39 @@ export class LlamaServer {
 
   /** 'ready' (our model answers), 'loading', 'other' (another server holds the port), or null (nothing answers). */
   private async probe(): Promise<'ready' | 'loading' | 'other' | null> {
+    let r: Response
     try {
-      const r = await fetch(`http://127.0.0.1:${this.port}/health`, { signal: AbortSignal.timeout(2000) })
+      r = await fetch(`http://127.0.0.1:${this.port}/health`, { signal: AbortSignal.timeout(2000) })
       await r.body?.cancel()
-      if (r.status === 503) return 'loading'
-      if (!r.ok) return 'other'
-      const m = await (await fetch(`${this.baseUrl}/models`, { signal: AbortSignal.timeout(2000) })).json() as { data?: Array<{ id?: string }> }
-      return m.data?.some(d => d.id === this.model) ? 'ready' : 'other'
     } catch {
       return null
     }
+    if (r.status === 503) return 'loading'
+    if (!r.ok) return 'other'
+    // Something answers /health with 200: a model list that is not llama-server's JSON means another server (before,
+    // the parse error read as "nothing answers", and a llama-server was started on a port that was taken).
+    let m: { data?: Array<{ id?: string }> } | null
+    try {
+      const models = await fetch(`${this.baseUrl}/models`, { signal: AbortSignal.timeout(2000) })
+      if (!models.ok) {
+        await models.body?.cancel()
+        return 'other'
+      }
+      m = await models.json() as { data?: Array<{ id?: string }> } | null
+    } catch (error) {
+      if ((error as Error).name === 'SyntaxError') return 'other'
+      return null
+    }
+    return Array.isArray(m?.data) && m.data.some(d => d?.id === this.model) ? 'ready' : 'other'
   }
 
-  ensure(signal?: AbortSignal): Promise<void> {
+  /** See `EngineServer.invalidate`. */
+  invalidate(): void {
+    this.checked = 0
+  }
+
+  ensure(signal?: AbortSignal, force = false): Promise<void> {
+    if (force) this.invalidate()
     if (Date.now() - this.checked < 5000) return Promise.resolve()
     if (!this.starting) {
       const run = this.start()
@@ -330,8 +382,13 @@ export class LlamaServer {
   }
 }
 
-/** The chat model behind a started-on-demand llama-server; a server that cannot start reads as unreachable (facts wait). */
-function managedChat(inner: OpenAIChat, server: LlamaServer): ChatModel & { busy(): Promise<boolean> } {
+/**
+ * The chat model behind a started-on-demand llama-server; a server that cannot start reads as unreachable (facts wait).
+ * When a request finds the server gone, the next one asks it again (and restarts it) instead of trusting its last
+ * answer: before, a crashed server was taken for running for 5 s after each check.
+ */
+export function managedChat(inner: Pick<OpenAIChat, 'baseUrl' | 'complete' | 'reachable' | 'busy'>,
+  server: Pick<LlamaServer, 'ensure' | 'invalidate'>): ChatModel & { busy(): Promise<boolean> } {
   return {
     baseUrl: inner.baseUrl,
     async complete(messages, options) {
@@ -341,7 +398,12 @@ function managedChat(inner: OpenAIChat, server: LlamaServer): ChatModel & { busy
         if (options.signal?.aborted) throw error
         throw new ChatUnavailableError(`cannot start the chat model: ${describe(error)}`)
       }
-      return inner.complete(messages, options)
+      try {
+        return await inner.complete(messages, options)
+      } catch (error) {
+        if ((error as Error)?.name === 'ChatUnavailableError') server.invalidate()
+        throw error
+      }
     },
     reachable: (signal?: AbortSignal) => inner.reachable(signal),
     busy: () => inner.busy(),
@@ -372,7 +434,8 @@ const NONCE = /^[0-9A-Za-z_-]{16,128}$/
 /** A nonce-only health request, which is answered without the token (with the proof only). */
 function proofRequest(req: IncomingMessage): string | null {
   if (req.method !== 'GET') return null
-  const url = new URL(req.url ?? '/', 'http://localhost')
+  const url = requestUrl(req)
+  if (!url) return null
   const nonce = url.searchParams.get('nonce') ?? ''
   return url.pathname === '/health' && NONCE.test(nonce) ? nonce : null
 }
@@ -425,7 +488,9 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
         // The input, not the server (a restart cannot help); or the caller stopped waiting.
         if (error instanceof InputTooLongError || signal?.aborted) throw error
         await sleep(1000, signal)
-        await engine.ensure(signal)  // the server may have been stopped by its other owner; start it again once
+        // The server may have been stopped by its other owner, or crashed: ask it again (not the answer cached for 5 s)
+        // and start it again once.
+        await engine.ensure(signal, true)
         return await http.embed(input, task, signal)
       }
     },
@@ -460,13 +525,15 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
   // Ollama only: pull the model when it is missing (EmbeddingGemma 300m only after the user accepted its terms). The
   // license notice is shown only when the endpoint is an Ollama server that lacks the model.
   let embeddingReady: Promise<void> = Promise.resolve()
+  /** Aborted by `close()`: a model pull in progress stops, so closing never waits for a download. */
+  const pullAbort = new AbortController()
   if (config.embedding.autoPull && !engine) {
     const base = config.embedding.model.split(':')[0]!
     const notice = MODEL_NOTICES[base]
     const gated = base === 'embeddinggemma'
     embeddingReady = (async () => {
       try {
-        const models = await ollamaModels(config.embedding.baseUrl)
+        const models = await ollamaModels(config.embedding.baseUrl, pullAbort.signal)
         if (!models || models.some(name => name.split(':')[0] === base)) return  // not Ollama (or not up), or present
         if (gated && !config.embedding.acceptModelLicense) {
           log('warn', `${notice} Set "embedding.acceptModelLicense": true in the config to let this server pull it, `
@@ -477,10 +544,10 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
           writeFileSync(join(config.dataDir, 'MODEL-NOTICE.txt'), notice + '\n')
           log('info', notice)
         }
-        const state = await ensureOllamaModel(config.embedding.baseUrl, config.embedding.model, m => log('info', m))
+        const state = await ensureOllamaModel(config.embedding.baseUrl, config.embedding.model, m => log('info', m), pullAbort.signal)
         if (state === 'pulled') log('info', `${config.embedding.model} is ready`)
       } catch (error) {
-        log('warn', `embedding model check skipped (${embeddingUrl}): ${describe(error)}`)
+        if (!pullAbort.signal.aborted) log('warn', `embedding model check skipped (${embeddingUrl}): ${describe(error)}`)
       }
     })()
   }
@@ -497,9 +564,14 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
     setInterval(() => { if (memory.embeddingState().ok === false) void memory.probeEmbedding() }, 30_000),
   ]
   let tick = () => {}
+  /** The fact extraction in progress (`close()` waits for it before it closes the store). */
+  let draining: Promise<void> = Promise.resolve()
   if (chat) {
-    tick = () => { void ready.then(() => memory.drain(async () => (chatServer !== null || config.chat.server === 'llama.cpp') && await chat.busy()))
-      .catch(e => log('warn', `facts: ${String(e)}`)) }
+    tick = () => {
+      if (stopping) return
+      draining = ready.then(() => memory.drain(async () => (chatServer !== null || config.chat.server === 'llama.cpp') && await chat.busy()))
+        .catch(e => { if (!stopping) log('warn', `facts: ${String(e)}`) })
+    }
     tick()
     timers.push(setInterval(tick, config.facts.intervalSeconds * 1000))
   }
@@ -528,12 +600,19 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
         req.resume()
         return send(res, refused[0], { error: refused[1] })
       }
-      const url = new URL(req.url ?? '/', 'http://localhost')
+      const url = requestUrl(req)
+      if (!url) {
+        req.resume()
+        return send(res, 400, { error: 'malformed request URL' })
+      }
       const nonce = proofRequest(req)
       if (nonce && config.token && !sameSecret(String(req.headers.authorization ?? ''), `Bearer ${config.token}`)) {
         return send(res, 200, { proof: healthProof(config.token, nonce) })
       }
       if (req.method === 'GET' && url.pathname === '/health') {
+        // `?brief=1`: that this process runs and which memory it serves, without counting rows (clients ask this before
+        // every request; the full answer scans every message and fact).
+        if (url.searchParams.get('brief') === '1') return send(res, 200, { status: 'ok', version: VERSION, pid: process.pid, dataDir })
         // `status` is about this process; whether memory works is in `embedding` / `chat` (ok, lastError) and `unindexed`.
         const state = memory.status()
         return send(res, 200, { status: 'ok', version: VERSION, pid: process.pid, dataDir, stats: { ...memory.stats(), unindexed: state.unindexed },
@@ -543,15 +622,17 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
       if (req.method !== 'POST') return send(res, 404, { error: 'not found' })
       const b = await body(req)
       if (url.pathname === '/v1/memory/messages') {
-        const session = String(b.session ?? '')
-        const messages = Array.isArray(b.messages) ? b.messages as Array<Record<string, unknown>> : []
+        const session = typeof b.session === 'string' || typeof b.session === 'number' ? String(b.session) : ''
+        const messages: unknown[] = Array.isArray(b.messages) ? b.messages : []
         if (!session) return send(res, 400, { error: 'session is required' })
         const base = Date.now()
-        const items = messages.filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
+        // Entries that are not message objects (`null`, numbers, arrays) are skipped like messages without text.
+        const items = messages.filter(isRecord)
+          .filter(m => (m.role === 'user' || m.role === 'assistant') && typeof m.text === 'string' && m.text.trim())
         // Answered once the messages are in the store; their windows are embedded afterwards, so a slow or hung
         // embedding model never holds the host (Hermes waits for this at the end of a session).
         const work = chain.then(() => items.map((m, k) => {
-          const at = typeof m.at === 'number' ? m.at : base + k
+          const at = typeof m.at === 'number' && Number.isFinite(m.at) ? m.at : base + k
           const id = typeof m.id === 'string' && m.id ? m.id
             : createHash('sha256').update(`${session}|${at}|${k}|${String(m.text)}`).digest('hex').slice(0, 16)
           return memory.record({ id, session, role: String(m.role), text: String(m.text), at })
@@ -596,7 +677,10 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
           ({ id: t.id, role: t.role, text: withoutRole(t.text), at: t.at, date: t.date })) })
       }
       if (url.pathname === '/v1/memory/flush') {
-        if (b.session) memory.maybeCloseSegment(String(b.session), true)
+        // `sessions`: several at once (an import flushes every conversation it stored in one request, not one each).
+        if (Array.isArray(b.sessions)) {
+          for (const s of b.sessions) if (typeof s === 'string' && s) memory.maybeCloseSegment(s, true)
+        } else if (b.session) memory.maybeCloseSegment(String(b.session), true)
         else memory.closeAll()
         tick()  // extract the closed segment's facts now, not at the next interval
         return send(res, 200, { ok: true })
@@ -631,49 +715,71 @@ export async function start(config: SidecarConfig): Promise<{ close(): Promise<v
       index: turns => { indexing = indexing.then(() => indexTurns(turns)) },
       settled: () => within(Promise.all([ready, indexing]), READY_WAIT_MS).then(() => {}),
     })
+    const fail = (res: ServerResponse, error: unknown) => {
+      log('warn', `proxy: request failed: ${describe(error)}`)
+      if (res.headersSent) res.destroy()
+      else send(res, 500, { error: { message: String(error), type: 'proxy_error' } })
+    }
     return createServer((req, res) => {
-      // Docker Desktop forwards host.docker.internal to this machine's loopback: chat apps in a container (Open WebUI) use it.
-      const refused = refusal(req, config, proxyPort, ['host.docker.internal'])
-      if (refused) {
+      // Nothing thrown here may end the process: this callback is not awaited by anyone.
+      try {
+        // Docker Desktop forwards host.docker.internal to this machine's loopback: chat apps in a container (Open WebUI) use it.
+        const refused = refusal(req, config, proxyPort, ['host.docker.internal'])
+        if (refused) {
+          req.resume()
+          return send(res, refused[0], { error: { message: refused[1], type: 'proxy_error' } })
+        }
+        handle(req, res).catch(error => fail(res, error))
+      } catch (error) {
         req.resume()
-        return send(res, refused[0], { error: { message: refused[1], type: 'proxy_error' } })
+        fail(res, error)
       }
-      void handle(req, res)
     })
   })() : null
   const listen = (s: ReturnType<typeof createServer>, at: number) =>
     new Promise<number>((resolve, reject) => { s.once('error', reject); s.listen(at, config.host, () => resolve((s.address() as { port: number }).port)) })
+
+  let closing: Promise<void> | null = null
+  /**
+   * Stops serving and closes the store, once (a second call, e.g. SIGTERM during a close, waits for the first). The
+   * store is closed only after the work that writes to it ended: queued captures, indexing, the backfill and the fact
+   * extraction in progress (they stop at once: `memory.close()` aborts their model requests).
+   */
+  const close = (): Promise<void> => closing ??= (async () => {
+    stopping = true
+    for (const t of timers) clearInterval(t)
+    const closed = server.listening ? new Promise<void>(resolve => server.close(() => resolve())) : Promise.resolve()
+    const proxyClosed = proxy?.listening ? new Promise<void>(resolve => proxy.close(() => resolve())) : Promise.resolve()
+    // Kept-alive connections would hold `server.close()` until they time out.
+    server.closeAllConnections()
+    proxy?.closeAllConnections()
+    pullAbort.abort()
+    memory.close()  // aborts model requests in flight, so open requests and queued indexing end now
+    await closed
+    await proxyClosed
+    await chain
+    await indexing
+    // `ready` may be replaced while it is awaited (a backfill started by the last request).
+    for (let current = ready; ; current = ready) {
+      await current.catch(() => {})
+      if (current === ready) break
+    }
+    await draining
+    memory.closeAll()
+    store.close()
+  })()
+
   const port = await listen(server, config.port)
   boundPort = port
   if (proxy) {
     try {
       proxyPort = await listen(proxy, config.proxy.port)
     } catch (error) {
-      for (const t of timers) clearInterval(t)
-      memory.close()
-      await new Promise<void>(resolve => server.close(() => resolve()))
-      store.close()
+      await close()
       throw new Error(`the proxy cannot listen on port ${config.proxy.port}: ${(error as Error).message}`)
     }
   }
-  return {
-    port,
-    proxyPort,
-    async close() {
-      stopping = true
-      for (const t of timers) clearInterval(t)
-      const closed = new Promise<void>(resolve => server.close(() => resolve()))
-      const proxyClosed = proxy ? new Promise<void>(resolve => proxy.close(() => resolve())) : Promise.resolve()
-      proxy?.closeAllConnections()
-      memory.close()  // aborts model requests in flight, so open requests and queued indexing end now
-      await closed
-      await proxyClosed
-      await chain
-      await indexing
-      memory.closeAll()
-      store.close()
-    },
-  }
+  return { port, proxyPort, close }
 }
 
 /**

@@ -252,3 +252,31 @@ test('dsh: recall.minSimilarity unset gates with 0.31 for EmbeddingGemma 300m on
     }
   }
 })
+
+test('dsh: with facts off the chat model still reranks when recall.rerank or tool.rerank asks for it (2026-12 audit)', async () => {
+  const asked = []
+  const server = (await import('node:http')).createServer((req, res) => {
+    let raw = ''
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      res.writeHead(200, { 'content-type': 'application/json' })
+      if (req.method === 'GET') return res.end('{"data":[{"id":"m"}]}')
+      const body = JSON.parse(raw)
+      asked.push(body.response_format?.json_schema?.name)
+      res.end(JSON.stringify({ choices: [{ message: { content: '{"ranking": [1]}' }, finish_reason: 'stop' }] }))
+    })
+  })
+  await new Promise(r => server.listen(0, '127.0.0.1', r))
+  const { fiber, say, call } = await boot({ llm: { baseUrl: `http://127.0.0.1:${server.address().port}/v1`, model: 'm', server: 'openai' },
+    facts: { enabled: false }, tool: { rerank: true } })
+  try {
+    say('older', 'user', 'My zanzibar locker code is 4417.')
+    await settle(100)
+    const found = await call('memory_search', { query: 'zanzibar locker code' })
+    assert.match(found, /zanzibar/)
+    assert.deepEqual(asked, ['rerank'], 'reranked, and no facts were extracted')
+  } finally {
+    fiber.dispose?.()
+    await new Promise(r => server.close(r))
+  }
+})

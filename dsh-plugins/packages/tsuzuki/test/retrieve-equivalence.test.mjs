@@ -99,7 +99,20 @@ async function reference(store, query, options) {
   const units = indexUnits(store)
   if (!units.length || !query.trim()) return { text: '', ids: [], reranked: false, candidates: 0, prompt: null }
   const [qv] = await embedder.embed([query], 'query')
-  const kept = units.filter(u => u.model === embedder.model() && u.vector.length === qv.length)
+  const usable = units.filter(u => u.model === embedder.model() && u.vector.length === qv.length)
+  // Changed 2026-12 (audit, Phase 2.4): only units that can be returned are ranked. Before, a unit whose every message is
+  // excluded (excludeSessions) or still in context (inContext) took a place in the POOL of 100 per set and was dropped
+  // after the ranking, so in a long current conversation earlier conversations were pushed out of the pool and the
+  // recall gate saw -Infinity. Leaving them out keeps the relative order (and every tie) of the units that remain, so
+  // with nothing excluded this is the algorithm before 2026-10-24, unchanged, and is compared exactly as before.
+  const turnOf = new Map(store.turns().map(t => [t.id, t]))
+  const excludedSessions = new Set(options.excludeSessions ?? [])
+  const returnable = id => {
+    const t = turnOf.get(id)
+    return !!t && !excludedSessions.has(t.session) && !options.inContext?.({ id: t.id, session: t.session })
+  }
+  const filtering = excludedSessions.size > 0 || options.inContext !== undefined
+  const kept = filtering ? usable.filter(u => u.turns.some(returnable)) : usable
   let order = p.distinct(p.rank(kept, kept.map(u => u.vector), qv).map(([i]) => i), kept)
   let reranked = false, prompt = null
   if (options.rerank && order.length) {

@@ -16,7 +16,22 @@ embed_url="${2:-}"
 case "$backend" in engine|ollama|llamacpp) ;; *) echo "unknown backend: $backend (engine, ollama or llamacpp)" >&2; exit 1;; esac
 [ "$backend" = ollama ] && embed_url="${embed_url:-http://127.0.0.1:11434/v1}"
 [ "$backend" = llamacpp ] && embed_url="${embed_url:-http://127.0.0.1:8291/v1}"
-case "$embed_url" in ""|http://127.0.0.1:*|http://localhost:*|http://\[::1\]:*) ;; *) echo "the embedding URL must be on this machine: $embed_url" >&2; exit 1;; esac
+# Checked by URL parsing, not by its first characters: http://127.0.0.1:1@example.com/v1 is example.com (the part
+# before @ is a user name), and a line break would end the YAML value and start a key of its own.
+if [ -n "$embed_url" ]; then
+  if ! problem="$(node -e '
+    const raw = process.argv[1]
+    if (/[\x00-\x1f\x7f]/.test(raw)) { console.log("it contains a line break or another control character"); process.exit(1) }
+    let url
+    try { url = new URL(raw) } catch { console.log("it is not a URL"); process.exit(1) }
+    if (url.protocol !== "http:" && url.protocol !== "https:") { console.log("it is not http(s)"); process.exit(1) }
+    if (url.username || url.password) { console.log("it has a user name or password (text before @)"); process.exit(1) }
+    if (!["127.0.0.1", "localhost", "[::1]"].includes(url.hostname)) { console.log(`its host ${url.hostname} is not this machine`); process.exit(1) }
+  ' "$embed_url")"; then
+    echo "the embedding URL must be on this machine (http://127.0.0.1:PORT/v1, localhost or [::1]): $embed_url: ${problem:-node is not installed}" >&2
+    exit 1
+  fi
+fi
 here="$(cd "$(dirname "$0")" && pwd)"
 plugins="$(cd "$here/.." && pwd)"
 engine="$(cd "$plugins/.." && pwd)"
@@ -31,8 +46,23 @@ if grep -q '^- id: tsuzuki' "$profile/cordis.patch.yml" 2>/dev/null; then
   exit 1
 fi
 case "$engine" in *"'"*) echo "the repository path contains a quote, which this script cannot write into YAML: $engine" >&2; exit 1;; esac
+# A YAML single-quoted scalar ('' stands for one quote).
+yaml_quote() { local q="'"; printf "'%s'" "${1//$q/$q$q}"; }
 
-(cd "$plugins" && npx -y pnpm@10.26.1 run build > /dev/null && npx -y pnpm@10.26.1 -r --filter './packages/*' pack --pack-destination "$plugins/dist" > /dev/null)
+# Dependencies first (a fresh checkout has none), and the output of a step that fails is shown: before, the build ran
+# with its output thrown away, so a compile error ended the script without a word.
+build_log="$(mktemp -t tsuzuki-install.XXXXXX)"
+trap 'rm -f "$build_log"' EXIT
+step() {
+  if ! (cd "$plugins" && "$@") > "$build_log" 2>&1; then
+    echo "failed: $*" >&2
+    tail -n 60 "$build_log" >&2
+    exit 1
+  fi
+}
+step npx -y pnpm@10.26.1 install --frozen-lockfile
+step npx -y pnpm@10.26.1 run build
+step npx -y pnpm@10.26.1 -r --filter './packages/*' pack --pack-destination "$plugins/dist"
 stamp="$(date +%Y%m%d-%H%M%S)"
 cp "$profile/cordis.patch.yml" "$profile/cordis.patch.yml.bak-memory-$stamp"
 cp "$profile/package.json" "$profile/package.json.bak-memory-$stamp"
@@ -46,7 +76,7 @@ if [ "$backend" != engine ]; then
   embedding_row="- id: text-embeddings-openai
   disabled: false
   config:
-    baseUrl: $embed_url
+    baseUrl: $(yaml_quote "$embed_url")
     model: embeddinggemma
     dimensions: 768
     taskPrefixes:

@@ -16,6 +16,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -136,7 +137,8 @@ class InstallTests(unittest.TestCase):
             self.assertIn(config["memory"]["nudge_interval"], (10, "10"), name)
             self.assertEqual((home / "config.yaml").read_text().count("provider:"), 1, name)
             sidecar = home / "tsuzuki" / "config.json"
-            self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
+            if os.name != "nt":  # Windows: the folder's ACLs, not mode bits (this test runs there too)
+                self.assertEqual(sidecar.stat().st_mode & 0o777, 0o600)
             self.assertRegex(json.loads(sidecar.read_text())["token"], r"^[0-9a-f]{48}$")
 
     def test_llamacpp_embeddings_and_a_local_url_only(self) -> None:
@@ -173,6 +175,39 @@ class InstallTests(unittest.TestCase):
         engine = json.loads((other / "tsuzuki" / "config.json").read_text())["embedding"]["engine"]
         self.assertEqual(engine["modelName"], "embeddinggemma-300m")
         self.assertEqual(engine["engineRoot"], str(repo))
+
+
+    def test_a_config_yaml_with_crlf_line_endings(self) -> None:
+        """2026-12 audit: Windows line endings; the memory block was not found and a second one was added."""
+        home = self.profile("win")
+        crlf = CONFIG.format(url="http://127.0.0.1:8080/v1").replace("\n", "\r\n")
+        (home / "config.yaml").write_bytes(crlf.encode())
+        self.assertIn("memory:\r\n", install.plan("win", self.root).text)
+        self.run_main("win")
+        raw = (home / "config.yaml").read_bytes().decode()
+        self.assertEqual(raw.count("memory:"), 1, raw)
+        self.assertNotIn("\r\r", raw)
+        self.assertEqual(raw.count("\n"), raw.count("\r\n"), "every line ends in CRLF, as before")
+        self.assertIn("memory:\r\n  provider: tsuzuki\r\n  tsuzuki:\r\n    server_js: ", raw)
+        self.assertIn("  memory_enabled: true", raw)
+        self.assertEqual(install.read_config_text(raw)["memory"]["provider"], "tsuzuki")
+        # with_provider on its own, too.
+        text = install.with_provider("model:\r\n  x: 1\r\nmemory:\r\n  a: 1\r\n", {"server_js": "s"})
+        self.assertEqual(text, 'model:\r\n  x: 1\r\nmemory:\r\n  provider: tsuzuki\r\n  tsuzuki:\r\n    server_js: "s"\r\n  a: 1\r\n')
+
+    def test_embedding_engine_that_is_not_built_changes_no_profile(self) -> None:
+        """2026-12 audit: checked before any profile is written (the first one was changed before)."""
+        first, second = self.profile("first"), self.profile("second")
+        before = (first / "config.yaml").read_text()
+        with mock.patch.object(install, "engine_missing", lambda repo: [".venv/bin/python"]):
+            with self.assertRaises(SystemExit) as caught:
+                install.main(["--home", str(self.root), "--embedding", "engine", "first", "second"])
+        self.assertIn("not built", str(caught.exception))
+        self.assertIn("nothing was changed", str(caught.exception))
+        for home in (first, second):
+            self.assertFalse((home / "plugins").exists(), home)
+            self.assertFalse((home / "tsuzuki").exists(), home)
+        self.assertEqual((first / "config.yaml").read_text(), before)
 
 
 class SimpleYamlTests(unittest.TestCase):
