@@ -64,7 +64,7 @@ CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS turns (
   seq INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, session TEXT NOT NULL, pos INTEGER NOT NULL,
   date TEXT NOT NULL, at INTEGER NOT NULL, role TEXT NOT NULL, text TEXT NOT NULL);
-CREATE INDEX IF NOT EXISTS turns_session ON turns(session, pos);
+-- turns(session, pos) is unique: see MemoryStore.migrate (created there, after duplicates of older versions are fixed).
 CREATE TABLE IF NOT EXISTS units (
   rowid INTEGER PRIMARY KEY AUTOINCREMENT, id TEXT UNIQUE NOT NULL, kind TEXT NOT NULL, session TEXT NOT NULL,
   text TEXT NOT NULL, turns TEXT NOT NULL, vector BLOB NOT NULL, model TEXT NOT NULL);
@@ -95,8 +95,6 @@ function splitKey(key: string): [string, number] {
 
 export class MemoryStore {
   readonly db: DatabaseSync
-  /** A forget deleted rows but could not rewrite the file yet. */
-  private uncompacted = false
 
   constructor(readonly path: string) {
     // Only the user may read the store (it holds whole conversations); SQLite gives the -wal and -shm files the
@@ -107,10 +105,55 @@ export class MemoryStore {
     }
     this.db = new DatabaseSync(path, { timeout: 5000 })
     this.db.exec(SCHEMA)
+    this.migrate()
+  }
+
+  /**
+   * Makes a message's position in its session unique. Two processes capturing into one session at once could give two
+   * messages the same position before (each read MAX(pos) before the other inserted): such a message moves to the end
+   * of its session, in capture order, and then the unique index replaces the plain one.
+   */
+  private migrate(): void {
+    if (this.db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'turns_session_pos'").get()) return
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const twins = this.db.prepare(`SELECT t.seq AS seq, t.session AS session FROM turns t
+        WHERE EXISTS (SELECT 1 FROM turns o WHERE o.session = t.session AND o.pos = t.pos AND o.seq < t.seq) ORDER BY t.seq`)
+        .all() as Array<{ seq: number, session: string }>
+      const move = this.db.prepare('UPDATE turns SET pos = (SELECT MAX(pos) + 1 FROM turns WHERE session = ?) WHERE seq = ?')
+      for (const t of twins) move.run(t.session, t.seq)
+      this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS turns_session_pos ON turns(session, pos); DROP INDEX IF EXISTS turns_session;')
+      this.db.exec('COMMIT')
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
 
   close(): void {
-    this.db.close()
+    if (this.db.isOpen) this.db.close()
+  }
+
+  /**
+   * SQLite's `data_version`: it changes when another connection (another process sharing the file) commits a write,
+   * never for this connection's own writes. Caches of what is stored compare it.
+   */
+  dataVersion(): number {
+    return Number((this.db.prepare('PRAGMA data_version').get() as { data_version: number }).data_version)
+  }
+
+  /** Runs `work` in a write transaction (`BEGIN IMMEDIATE`), or inside the transaction already open. */
+  private transaction<T>(work: () => T): T {
+    if (this.db.isTransaction) return work()
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = work()
+      this.db.exec('COMMIT')
+      return value
+    } catch (e) {
+      this.db.exec('ROLLBACK')
+      throw e
+    }
   }
 
   getMeta(key: string): string | undefined {
@@ -129,14 +172,20 @@ export class MemoryStore {
 
   // -- turns ----------------------------------------------------------------------------
 
-  /** Appends a message to its session; returns the stored turn (idempotent on `id`). */
+  /**
+   * Appends a message to its session; returns the stored turn (idempotent on `id`). The check, the next position and
+   * the insert are one write transaction: another process capturing into the same file at the same moment waits, so
+   * two messages never get the same position (and the same message is never stored twice).
+   */
   addTurn(turn: Omit<StoredTurn, 'seq' | 'pos'>): StoredTurn {
-    const existing = this.turn(turn.id)
-    if (existing) return existing
-    const row = this.db.prepare('SELECT COALESCE(MAX(pos) + 1, 0) AS pos FROM turns WHERE session = ?').get(turn.session) as { pos: number }
-    this.db.prepare('INSERT INTO turns(id, session, pos, date, at, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
-      .run(turn.id, turn.session, row.pos, turn.date, turn.at, turn.role, turn.text)
-    return this.turn(turn.id)!
+    return this.transaction(() => {
+      const existing = this.turn(turn.id)
+      if (existing) return existing
+      const row = this.db.prepare('SELECT COALESCE(MAX(pos) + 1, 0) AS pos FROM turns WHERE session = ?').get(turn.session) as { pos: number }
+      this.db.prepare('INSERT INTO turns(id, session, pos, date, at, role, text) VALUES (?, ?, ?, ?, ?, ?, ?)')
+        .run(turn.id, turn.session, row.pos, turn.date, turn.at, turn.role, turn.text)
+      return this.turn(turn.id)!
+    })
   }
 
   turn(id: string): StoredTurn | undefined {
@@ -155,6 +204,13 @@ export class MemoryStore {
   /** All turns in capture order (sessions appear in the order they started). */
   turns(): StoredTurn[] {
     return this.db.prepare('SELECT * FROM turns ORDER BY seq').all() as unknown as StoredTurn[]
+  }
+
+  /** Sessions with messages after their last segment (all of them when a session has no segment yet). */
+  openSessions(): string[] {
+    return (this.db.prepare(`SELECT t.session AS session FROM (SELECT session, MAX(pos) AS last FROM turns GROUP BY session) t
+      WHERE t.last > COALESCE((SELECT MAX(last_pos) FROM segments s WHERE s.session = t.session), -1)`).all() as Array<{ session: string }>)
+      .map(r => r.session)
   }
 
   sessionTurns(session: string, fromPos = 0): StoredTurn[] {
@@ -222,29 +278,28 @@ export class MemoryStore {
   }
 
   /**
-   * Records a finished extraction: facts (possibly none) and done, or a failed attempt.
-   * @returns false when the segment no longer exists (a forget removed it meanwhile); nothing is written then.
+   * Records a finished extraction: facts (possibly none) and done, or a failed attempt. Only a segment that is still
+   * pending is changed: another process sharing the file may have finished it meanwhile (its facts are kept, not
+   * mixed with these), and the facts written replace every fact of the segment, so a longer earlier list leaves no
+   * stale tail behind.
+   * @returns false when the segment no longer exists or is not pending (a forget removed it, another process finished
+   *   it); nothing is written then.
    */
   finishSegment(id: string, facts: readonly Fact[] | null, error?: string, maxAttempts = 3): boolean {
-    this.db.exec('BEGIN')
-    try {
-      let found: boolean
+    return this.transaction(() => {
       if (facts) {
-        found = this.db.prepare("UPDATE segments SET status = 'done', attempts = attempts + 1, error = NULL WHERE id = ?").run(id).changes > 0
+        const found = this.db.prepare("UPDATE segments SET status = 'done', attempts = attempts + 1, error = NULL WHERE id = ? AND status = 'pending'")
+          .run(id).changes > 0
         if (found) {
-          facts.forEach((f, j) => this.db.prepare('INSERT OR REPLACE INTO facts(segment, j, fact, turns) VALUES (?, ?, ?, ?)')
-            .run(id, j, f.fact, JSON.stringify(f.turns)))
+          this.db.prepare('DELETE FROM facts WHERE segment = ?').run(id)
+          const insert = this.db.prepare('INSERT INTO facts(segment, j, fact, turns) VALUES (?, ?, ?, ?)')
+          facts.forEach((f, j) => insert.run(id, j, f.fact, JSON.stringify(f.turns)))
         }
-      } else {
-        found = this.db.prepare("UPDATE segments SET attempts = attempts + 1, error = ?, status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END WHERE id = ?")
-          .run(error ?? 'unknown', maxAttempts, id).changes > 0
+        return found
       }
-      this.db.exec('COMMIT')
-      return found
-    } catch (e) {
-      this.db.exec('ROLLBACK')
-      throw e
-    }
+      return this.db.prepare("UPDATE segments SET attempts = attempts + 1, error = ?, status = CASE WHEN attempts + 1 >= ? THEN 'failed' ELSE 'pending' END WHERE id = ? AND status = 'pending'")
+        .run(error ?? 'unknown', maxAttempts, id).changes > 0
+    })
   }
 
   /** Facts keyed by segment, in segment creation order (the order fact units are built). */
@@ -359,25 +414,35 @@ export class MemoryStore {
         db.exec('DROP TABLE temp.forget_turns; DROP TABLE temp.forget_segments;')
       }
       db.prepare("INSERT INTO meta(key, value) VALUES ('generation', '1') ON CONFLICT(key) DO UPDATE SET value = CAST(value AS INTEGER) + 1").run()
+      // Set with the deletion, cleared once the file is rewritten: a process that ends (or crashes) before the rewrite,
+      // or that another reader keeps from it, leaves the mark for the next one to finish (it was a field of the object
+      // before, lost with the process).
+      db.prepare("INSERT INTO meta(key, value) VALUES ('uncompacted', '1') ON CONFLICT(key) DO UPDATE SET value = '1'").run()
       after = count()
       db.exec('COMMIT')
     } catch (e) {
       db.exec('ROLLBACK')
       throw e
     }
-    const vacuumed = this.compact()
-    this.uncompacted = !vacuumed
+    const vacuumed = this.compactMarked()
     return {
       turns: before.turns - after.turns, units: before.units - after.units, facts: before.facts - after.facts, segments, links,
       vacuumed, reindex: reindex.map(id => this.turn(id)).filter((t): t is StoredTurn => t !== undefined),
     }
   }
 
-  /** Retries the rewrite an earlier forget could not do. True when it ran now. */
+  /** Retries the rewrite an earlier forget (in this process or another) could not do. True when it ran now. */
   retryCompact(): boolean {
-    if (!this.uncompacted) return false
-    this.uncompacted = !this.compact()
-    return !this.uncompacted
+    if (this.getMeta('uncompacted') !== '1') return false
+    return this.compactMarked()
+  }
+
+  /** `compact()`, clearing the mark first so the rewrite also empties the WAL of that change; marked again on failure. */
+  private compactMarked(): boolean {
+    this.db.prepare("DELETE FROM meta WHERE key = 'uncompacted'").run()
+    const done = this.compact()
+    if (!done) this.setMeta('uncompacted', '1')
+    return done
   }
 
   /** Deletes links whose fact is gone, bridging old -> (gone ...) -> new as old -> new. Returns the links deleted. */
@@ -388,7 +453,11 @@ export class MemoryStore {
     const dangling = all.filter(l => !exists.has(l.old) || !exists.has(l.new))
     if (!dangling.length) return 0
     const next = new Map<string, string[]>()
-    for (const l of all) next.set(l.old, [...(next.get(l.old) ?? []), l.new])
+    for (const l of all) {
+      const list = next.get(l.old)
+      if (list) list.push(l.new)
+      else next.set(l.old, [l.new])
+    }
     const bridges: Array<{ old: string, new: string }> = []
     for (const l of dangling) {
       if (!exists.has(l.old) || exists.has(l.new)) continue

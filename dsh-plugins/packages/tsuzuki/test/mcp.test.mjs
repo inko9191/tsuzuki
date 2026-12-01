@@ -186,3 +186,93 @@ test('mcp: a program that took the port gets no token, and the client says why',
     await new Promise(r => impostor.close(r))
   }
 })
+
+// -- 2026-12 audit: invalid JSON-RPC, IPv6 loopback, a client that closed stdout, cheap health checks -------------------
+
+test('mcp: requests that are not valid JSON-RPC get -32600; only an object without an id is a notification', async () => {
+  const h = mcpHandler({ post: async () => ({}) }, { forget: false })
+  for (const bad of [null, 42, 'ping', [], [{ jsonrpc: '2.0', id: 1, method: 'ping' }]]) {
+    assert.deepEqual(await h.handle(bad), { jsonrpc: '2.0', id: null, error: { code: -32600, message: 'invalid request: expected a JSON-RPC object' } },
+      JSON.stringify(bad))
+  }
+  for (const id of [null, {}, [1], true]) {
+    const r = await h.handle({ jsonrpc: '2.0', id, method: 'ping' })
+    assert.equal(r.error.code, -32600, `id ${JSON.stringify(id)}`)
+    assert.equal(r.id, null)
+  }
+  const noMethod = await h.handle({ jsonrpc: '2.0', id: 7 })
+  assert.deepEqual([noMethod.id, noMethod.error.code], [7, -32600])
+  assert.equal(await h.handle({ jsonrpc: '2.0', method: 'ping' }), null, 'a notification gets no answer')
+  assert.equal(await h.handle({ jsonrpc: '2.0' }), null, 'nor an invalid notification')
+  assert.deepEqual((await h.handle({ jsonrpc: '2.0', id: 'a', method: 'ping' })).result, {})
+})
+
+test('mcp: the sidecar address follows config.host (IPv6 loopback in brackets)', async () => {
+  const { sidecarBase } = await import('../lib/mcp.js')
+  assert.equal(sidecarBase('127.0.0.1', 8297), 'http://127.0.0.1:8297')
+  assert.equal(sidecarBase('::1', 8297), 'http://[::1]:8297')
+  assert.equal(sidecarBase('[::1]', 8297), 'http://[::1]:8297')
+  assert.equal(sidecarBase('0.0.0.0', 8297), 'http://127.0.0.1:8297')
+  assert.equal(sidecarBase('', 8297), 'http://127.0.0.1:8297')
+  assert.equal(sidecarBase('localhost', 8297), 'http://localhost:8297')
+  // A sidecar that listens on ::1 only is reached (before: always 127.0.0.1).
+  const probe = createServer()
+  const ipv6 = await new Promise(r => { probe.once('error', () => r(false)); probe.listen(0, '::1', () => probe.close(() => r(true))) })
+  if (!ipv6) return
+  const emb = await fakeEmbeddings()
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-'))
+  const config = { ...defaults(join(dir, 'memory')), host: '::1', port: 0, token: 'secret-token',
+    embedding: { ...defaults(dir).embedding, baseUrl: emb.url, autoPull: false } }
+  const s = await start(config)
+  try {
+    const path = join(dir, 'config.json')
+    writeFileSync(path, JSON.stringify({ ...config, port: s.port }))
+    const sidecar = httpSidecar(path, join(LIB, 'server.js'))
+    assert.deepEqual(await sidecar.post('/v1/memory/messages', { session: 'a', messages: [{ role: 'user', text: 'I keep bees.' }] }), { stored: 1 })
+    assert.equal((await sidecar.health()).stats.turns, 1)
+  } finally {
+    await s.close()
+    await emb.close()
+  }
+})
+
+test('mcp: a client that closed stdout (EPIPE) ends the serving, not the process', async () => {
+  const { Readable, Writable } = await import('node:stream')
+  const { serveStdio } = await import('../lib/mcp.js')
+  const h = mcpHandler({ post: async () => ({}) }, { forget: false })
+  const input = Readable.from([JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'ping' }) + '\n',
+    JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'ping' }) + '\n', 'not json\n'])
+  const output = new Writable({ write(chunk, encoding, callback) { callback(Object.assign(new Error('write EPIPE'), { code: 'EPIPE' })) } })
+  const stderr = process.stderr.write
+  process.stderr.write = () => true
+  try {
+    await serveStdio(h, input, output)
+  } finally {
+    process.stderr.write = stderr
+  }
+  output.write('late\n')  // a write after the end raises 'error' again: it must not be unhandled
+  await new Promise(r => setImmediate(r))
+})
+
+test('mcp: each request checks the sidecar with the brief health answer, not the full one that counts every row', async () => {
+  const { healthProof } = await import('../lib/server.js')
+  const dir = mkdtempSync(join(tmpdir(), 'mcp-'))
+  const seen = []
+  const sidecar = createServer((req, res) => {
+    seen.push(req.url)
+    const url = new URL(req.url, 'http://x')
+    res.writeHead(200, { 'content-type': 'application/json' })
+    if (url.searchParams.get('nonce') && req.headers.authorization === undefined) return res.end(JSON.stringify({ proof: healthProof('secret-token', url.searchParams.get('nonce')) }))
+    if (url.pathname === '/health') return res.end(JSON.stringify({ status: 'ok', dataDir: join(dir, 'memory') }))
+    res.end('{"stored":1}')
+  })
+  await new Promise(r => sidecar.listen(0, '127.0.0.1', r))
+  try {
+    const { path } = writeConfig(dir, 'http://127.0.0.1:9/v1', sidecar.address().port)
+    const client = httpSidecar(path, join(LIB, 'server.js'))
+    await client.post('/v1/memory/messages', { session: 'a', messages: [] })
+    assert.deepEqual(seen.filter(u => !u.includes('nonce')), ['/health?brief=1', '/v1/memory/messages'])
+  } finally {
+    await new Promise(r => sidecar.close(r))
+  }
+})

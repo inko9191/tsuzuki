@@ -97,9 +97,13 @@ class Clock:
     def __init__(self):
         self.process_start = process_start_time()
         self.marks: dict[str, float] = {}
+        # The startup thread marks while request threads report (/stats): iterating a dict that changes size raises.
+        self._lock = threading.Lock()
 
     def mark(self, name: str) -> None:
-        self.marks[name] = time.time() - self.process_start
+        with self._lock:
+            self.marks[name] = time.time() - self.process_start
 
     def report(self) -> dict[str, float]:
-        return {f"{name}_s": round(value, 4) for name, value in self.marks.items()}
+        with self._lock:
+            return {f"{name}_s": round(value, 4) for name, value in self.marks.items()}

@@ -30,9 +30,9 @@ class NativePipeline:
         self.prompts = st.get("prompts", {})
         self.default_prompt_name = st.get("default_prompt_name")
         self.max_seq_length = sb.get("max_seq_length")
+        # EmbeddingGemma 300m's sentence_bert_config.json has no modality_config: plain text (prompt + text), as the
+        # server's tokenizer reads it.
         modalities = sb.get("modality_config") or {}
-        if not modalities:
-            raise ValueError("Cannot determine input format without modality_config")
         self.input_format = "chat" if "message" in modalities else "plain"
         self.engine = load_extension(build_dir).Engine(str(self.model_dir), dtype)
 

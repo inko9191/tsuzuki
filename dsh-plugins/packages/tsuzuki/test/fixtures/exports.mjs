@@ -1,11 +1,12 @@
 // Export files for the importer and CLI tests: a minimal zip writer, and ChatGPT / Claude conversations.json content.
 import { deflateRawSync } from 'node:zlib'
 
-/** A zip archive of `files` ({name: Buffer}); deflated unless `stored`. */
+/** A zip archive of `files` ({name: Buffer}, or [[name, Buffer]] to repeat a name); deflated unless `stored`. */
 export function makeZip(files, stored = false) {
+  const list = Array.isArray(files) ? files : Object.entries(files)
   const locals = [], centrals = []
   let offset = 0
-  for (const [name, data] of Object.entries(files)) {
+  for (const [name, data] of list) {
     const body = stored ? data : deflateRawSync(data)
     const n = Buffer.from(name)
     const local = Buffer.alloc(30)
@@ -21,7 +22,7 @@ export function makeZip(files, stored = false) {
   }
   const cd = Buffer.concat(centrals)
   const end = Buffer.alloc(22)
-  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(files).length, 8); end.writeUInt16LE(Object.keys(files).length, 10)
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(list.length, 8); end.writeUInt16LE(list.length, 10)
   end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16)
   return Buffer.concat([...locals, cd, end])
 }

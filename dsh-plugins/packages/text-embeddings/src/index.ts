@@ -181,7 +181,8 @@ export abstract class TextEmbeddings extends Service {
     } catch (error) {
       const kind: TextEmbeddingErrorKind = TextEmbeddingError.is(error) ? error.kind : 'provider'
       this.ctx.emit('text-embeddings/settled', {
-        provider, inputs: request.input.length, dimensions: spec?.dimensions ?? request.dimensions ?? 0,
+        // A request whose input is not a list (refused by resolve) still emits its event, instead of a TypeError here.
+        provider, inputs: Array.isArray(request.input) ? request.input.length : 0, dimensions: spec?.dimensions ?? request.dimensions ?? 0,
         task: spec?.task ?? request.task ?? null, durationMs: performance.now() - started, promptTokens: 0, error: kind,
       })
       throw TextEmbeddingError.is(error) ? error : new TextEmbeddingError('provider', String(error), { cause: error })

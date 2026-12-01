@@ -23,6 +23,14 @@ import numpy as np
 from .metrics import RequestStats
 
 
+class QueueFull(Exception):
+    """More jobs wait than the queue holds (the server answers 503 instead of letting the queue grow without end)."""
+
+
+class Stopped(Exception):
+    """The batcher was stopped: a job submitted now would never run."""
+
+
 @dataclass
 class Job:
     sequences: list[list[int]]
@@ -34,28 +42,48 @@ class Job:
 
 class Batcher:
     def __init__(self, engine, pad_id: int, stats: RequestStats, full_dimensions: int,
-                 max_batch_tokens: int, max_batch_rows: int, wait_ms: float):
+                 max_batch_tokens: int, max_batch_rows: int, wait_ms: float, max_queue: int = 1024):
         self.engine, self.pad_id, self.stats = engine, pad_id, stats
         self.full_dimensions = full_dimensions
         self.max_batch_tokens, self.max_batch_rows, self.wait = max_batch_tokens, max_batch_rows, wait_ms / 1e3
+        self.max_queue = max(1, max_queue)
         self._queue: queue.Queue[Job | None] = queue.Queue()
+        # Submitting and stopping exclude each other: a job put after the stop sentinel would wait forever.
+        self._lock = threading.Lock()
+        self._stopped = False
         self._thread = threading.Thread(target=self._run, name="egemma-batcher", daemon=True)
         self._thread.start()
 
     def submit(self, sequences: list[list[int]], dimensions: int) -> Job:
-        job = Job(sequences, dimensions)
-        self._queue.put(job)
-        return job
+        """Queues a job. Raises Stopped after stop(), and QueueFull when ``max_queue`` jobs already wait."""
+        with self._lock:
+            if self._stopped:
+                raise Stopped("the batcher is stopped")
+            if self._queue.qsize() >= self.max_queue:
+                raise QueueFull(f"{self.max_queue} requests are already waiting; try again shortly")
+            job = Job(sequences, dimensions)
+            self._queue.put(job)
+            return job
 
     def depth(self) -> int:
         return self._queue.qsize()
 
     def stop(self) -> None:
-        self._queue.put(None)
+        with self._lock:
+            if self._stopped:
+                return
+            self._stopped = True
+            self._queue.put(None)
         self._thread.join(timeout=30)
 
+    @staticmethod
+    def _claim(job: Job) -> bool:
+        """Marks a job running; False when its caller cancelled it (timed out) while it waited: it is not computed."""
+        return job.future.set_running_or_notify_cancel()
+
     def _collect(self, first: Job) -> tuple[list[Job], bool]:
-        jobs, rows = [first], len(first.sequences)
+        jobs = [first] if self._claim(first) else []
+        rows = sum(len(job.sequences) for job in jobs)
         deadline = time.perf_counter() + self.wait
         while rows < self.max_batch_rows:
             remaining = deadline - time.perf_counter()
@@ -67,6 +95,8 @@ class Batcher:
                 break
             if job is None:
                 return jobs, True
+            if not self._claim(job):
+                continue
             jobs.append(job)
             rows += len(job.sequences)
         return jobs, False
@@ -78,7 +108,8 @@ class Batcher:
                 return
             jobs, stopping = self._collect(first)
             try:
-                self._execute(jobs)
+                if jobs:
+                    self._execute(jobs)
             except BaseException as error:  # every waiting caller must learn the outcome
                 for job in jobs:
                     if not job.future.done():

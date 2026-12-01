@@ -1,5 +1,6 @@
 // Stand-in for egemma-server used by the supervisor tests.
-// FAKE_MODE: ready | fail | crash (exit after FAKE_CRASH_MS) | hang (health stops answering after ready)
+// FAKE_MODE: ready | fail | crash (exit after FAKE_CRASH_MS) | hang (health stops answering after ready) | silent (listens,
+// never says it is ready)
 import { createServer } from 'node:http'
 
 const port = Number(process.argv[process.argv.indexOf('--port') + 1])
@@ -27,6 +28,7 @@ const server = createServer((req, res) => {
   })
 })
 server.listen(port, '127.0.0.1', () => {
+  if (mode === 'silent') return
   console.log(JSON.stringify({ event: 'ready', port, pid: process.pid, cold_start: { ready_s: 0.01 } }))
   if (mode === 'crash') setTimeout(() => process.exit(3), Number(process.env.FAKE_CRASH_MS ?? 100))
   if (mode === 'hang') setTimeout(() => { healthy = false }, 50)

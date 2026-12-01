@@ -55,10 +55,31 @@ async function call(url: string, init: RequestInit, caller: AbortSignal | undefi
       throw new ChatUnavailableError(`cannot reach ${url}: ${String((error as Error).cause ?? error)}`, { cause: error })
     }
   }
-  if (response.status === 502 || response.status === 503) {
-    throw new ChatUnavailableError(`${url}: HTTP ${response.status} ${(await response.text()).slice(0, 200)}`)
+  // Busy (429), not serving yet or behind a gateway that gave up (502-504): wait, as for a server that is down.
+  if (UNAVAILABLE_STATUS.has(response.status)) {
+    throw new ChatUnavailableError(`${url}: HTTP ${response.status} ${(await response.text().catch(() => '')).slice(0, 200)}`)
   }
   return response
+}
+
+const UNAVAILABLE_STATUS = new Set([429, 502, 503, 504])
+
+/**
+ * The JSON body of `response`. A connection that breaks while the body is read is the server being unavailable, and a
+ * limit that runs out then is a timeout (before, both were plain errors, and fact extraction spent an attempt on them).
+ */
+async function readJson<T>(response: Response, url: string, caller: AbortSignal | undefined, timeoutMs: number): Promise<T> {
+  try {
+    return await response.json() as T
+  } catch (error) {
+    if (caller?.aborted) throw error
+    const name = (error as Error).name
+    if (name === 'SyntaxError') throw new Error(`${url}: the answer is not JSON (${(error as Error).message})`, { cause: error })
+    if (name === 'TimeoutError' || (name === 'AbortError' && !caller?.aborted)) {
+      throw Object.assign(new Error(`${url}: no answer within ${timeoutMs} ms`, { cause: error }), { name: 'TimeoutError' })
+    }
+    throw new ChatUnavailableError(`${url}: the answer broke off: ${String((error as Error).cause ?? error)}`, { cause: error })
+  }
 }
 
 export class OpenAIChat implements ChatModel {
@@ -79,9 +100,12 @@ export class OpenAIChat implements ChatModel {
     if (this.resolved) return this.resolved
     const response = await call(this.url('/models'), { headers: this.headers(), signal: timeout(signal, this.config.timeoutMs) }, signal,
       this.config.timeoutMs)
-    if (!response.ok) throw new Error(`GET ${this.url('/models')}: HTTP ${response.status}`)
-    const body = await response.json() as { data?: Array<{ id?: string }> }
-    const id = body.data?.[0]?.id
+    if (!response.ok) {
+      await response.body?.cancel()  // an unread body holds its connection
+      throw new Error(`GET ${this.url('/models')}: HTTP ${response.status}`)
+    }
+    const body = await readJson<{ data?: Array<{ id?: string }> } | null>(response, this.url('/models'), signal, this.config.timeoutMs)
+    const id = body?.data?.[0]?.id
     if (!id) throw new Error(`GET ${this.url('/models')} returned no model id`)
     return this.resolved = id
   }
@@ -97,10 +121,11 @@ export class OpenAIChat implements ChatModel {
       method: 'POST', headers: this.headers(), body: JSON.stringify(body), signal: timeout(options.signal, this.config.timeoutMs),
     }, options.signal, this.config.timeoutMs)
     if (!response.ok) {
-      throw new Error(`POST ${this.url('/chat/completions')}: HTTP ${response.status} ${(await response.text()).slice(0, 200)}`)
+      throw new Error(`POST ${this.url('/chat/completions')}: HTTP ${response.status} ${(await response.text().catch(() => '')).slice(0, 200)}`)
     }
-    const value = await response.json() as { choices?: Array<{ message?: { content?: string | null }, finish_reason?: string }> }
-    const choice = value.choices?.[0]
+    const value = await readJson<{ choices?: Array<{ message?: { content?: string | null }, finish_reason?: string }> } | null>(
+      response, this.url('/chat/completions'), options.signal, this.config.timeoutMs)
+    const choice = value?.choices?.[0]
     if (!choice) throw new Error('chat completion without choices')
     if (choice.finish_reason === 'length') throw new OutputLimitError('generation stopped: length')
     if (choice.finish_reason && choice.finish_reason !== 'stop') throw new Error(`generation stopped: ${choice.finish_reason}`)
@@ -136,7 +161,10 @@ export class OpenAIChat implements ChatModel {
     try {
       const root = this.config.baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
       const response = await fetch(root + '/slots', { headers: this.headers(), signal: AbortSignal.timeout(1000) })
-      if (!response.ok) return false
+      if (!response.ok) {
+        await response.body?.cancel()
+        return false
+      }
       const slots = await response.json() as Array<{ is_processing?: boolean }>
       return Array.isArray(slots) && slots.some(s => s.is_processing === true)
     } catch {

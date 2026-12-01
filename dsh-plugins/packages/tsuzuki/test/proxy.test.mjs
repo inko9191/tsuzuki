@@ -260,3 +260,153 @@ test('proxy: an upstream on another machine is refused unless allowed', async ()
   await assert.rejects(start({ ...base, port: 0, proxy: { ...base.proxy, enabled: true, port: 0, upstream: 'https://api.example.com/v1' } }),
     /not on this machine/)
 })
+
+// -- 2026-12 audit: replies after tool calls, a client that hangs up, compressed answers, odd bodies -------------------
+
+/** A sidecar with the proxy in front of `handler` (the model server), and embeddings that can hang on queries. */
+async function proxied(handler, embedding = {}) {
+  const state = { hangQueries: false }
+  const emb = await serve((req, res) => {
+    let raw = ''
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      const b = JSON.parse(raw)
+      if (state.hangQueries && b.input.some(t => t.startsWith('task: search result | query: '))) return  // never answers
+      res.writeHead(200, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ data: b.input.map((t, index) => ({ index, embedding: vector(t) })) }))
+    })
+  })
+  const seen = []
+  const model = await serve((req, res) => {
+    let raw = ''
+    req.on('data', c => { raw += c })
+    req.on('end', () => {
+      seen.push({ path: req.url, headers: req.headers, raw })
+      handler(req, res, raw)
+    })
+  })
+  const dir = mkdtempSync(join(tmpdir(), 'proxy-'))
+  const base = defaults(dir)
+  const s = await start({ ...base, port: 0, token: 'tok', embedding: { ...base.embedding, baseUrl: `${emb.url}/v1`, autoPull: false, ...embedding },
+    proxy: { ...base.proxy, enabled: true, port: 0, upstream: `${model.url}/v1` } })
+  const health = () => fetch(`http://127.0.0.1:${s.port}/health`, { headers: { authorization: 'Bearer tok' } }).then(r => r.json())
+  const chat = (body, init = {}) => fetch(`http://127.0.0.1:${s.proxyPort}/v1/chat/completions`, { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer tok' }, body: typeof body === 'string' ? body : JSON.stringify(body), ...init })
+  const session = id => fetch(`http://127.0.0.1:${s.port}/v1/memory/session`, { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer tok' }, body: JSON.stringify({ session: id }) }).then(r => r.json())
+  const sessions = () => fetch(`http://127.0.0.1:${s.port}/v1/memory/sessions`, { method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: 'Bearer tok' }, body: '{}' }).then(r => r.json()).then(b => b.sessions)
+  const close = async () => { await s.close(); await model.close(); await emb.close() }
+  return { s, state, seen, health, chat, session, sessions, close }
+}
+
+const json = (res, value, status = 200) => { res.writeHead(status, { 'content-type': 'application/json' }); res.end(JSON.stringify(value)) }
+
+test('proxy: after a tool call, the model\'s answer to the user is stored too (no recall added to it)', async () => {
+  const t = await proxied((req, res, raw) => {
+    const b = JSON.parse(raw)
+    const last = b.messages.at(-1)
+    if (last.role === 'user') {
+      return json(res, { choices: [{ index: 0, finish_reason: 'tool_calls', message: { role: 'assistant', content: null,
+        tool_calls: [{ id: 'call-1', type: 'function', function: { name: 'weather', arguments: '{"city":"Kyoto"}' } }] } }] })
+    }
+    res.writeHead(200, { 'content-type': 'text/event-stream' })
+    for (const piece of ['It is ', 'sunny in ', 'Kyoto today.']) res.write(`data: ${JSON.stringify({ choices: [{ index: 0, delta: { content: piece } }] })}\n\n`)
+    res.end('data: [DONE]\n\n')
+  })
+  try {
+    const user = { role: 'user', content: 'What is the weather in Kyoto?' }
+    const first = await (await t.chat({ messages: [user], tools: [{ type: 'function', function: { name: 'weather' } }] })).json()
+    const call = first.choices[0].message
+    const answer = await (await t.chat({ stream: true, messages: [user, call,
+      { role: 'tool', tool_call_id: 'call-1', content: '{"sky":"sunny"}' }] })).text()
+    assert.match(answer, /sunny in /)
+    assert.doesNotMatch(t.seen.at(-1).raw, /<memory>/, 'nothing recalled into a tool round')
+    let stored = []
+    for (let k = 0; k < 50 && stored.length < 2; k++) {
+      const [only] = await t.sessions()
+      stored = only ? (await t.session(only.session)).messages : []
+      if (stored.length < 2) await new Promise(r => setTimeout(r, 20))
+    }
+    assert.equal((await t.sessions()).length, 1, 'the same conversation')
+    assert.deepEqual(stored.map(m => [m.role, m.text]), [['user', 'What is the weather in Kyoto?'], ['assistant', 'It is sunny in Kyoto today.']])
+    // With x-memory: off nothing is stored, after a tool call either.
+    await (await t.chat({ messages: [user, call, { role: 'tool', tool_call_id: 'call-1', content: 'rain' }] },
+      { headers: { 'content-type': 'application/json', authorization: 'Bearer tok', 'x-memory': 'off' } })).text()
+    assert.equal((await t.health()).stats.turns, 2)
+  } finally {
+    await t.close()
+  }
+})
+
+test('proxy: a client that hangs up during the recall: the model server is not asked and nothing is stored for it', async () => {
+  const t = await proxied((req, res, raw) => {
+    const text = textOf(JSON.parse(raw).messages.at(-1).content)
+    json(res, { choices: [{ index: 0, message: { role: 'assistant', content: `Reply to: ${text}` }, finish_reason: 'stop' }] })
+  }, { queryTimeoutMs: 1500 })
+  try {
+    await (await t.chat({ messages: [{ role: 'user', content: 'I adopted a cat named Mochi.' }] })).json()
+    for (let k = 0; k < 100 && (await t.health()).stats.unindexed; k++) await new Promise(r => setTimeout(r, 20))
+    const asked = t.seen.length
+    t.state.hangQueries = true
+    const gone = new AbortController()
+    const pending = t.chat({ messages: [{ role: 'user', content: 'What does Mochi eat?' }] }, { signal: gone.signal }).catch(e => e.name)
+    await new Promise(r => setTimeout(r, 200))
+    gone.abort()
+    assert.equal(await pending, 'AbortError')
+    await new Promise(r => setTimeout(r, 1800))  // past the query limit, when the request would have gone on
+    assert.equal(t.seen.length, asked, 'nothing was sent to the model server')
+    const turns = (await t.health()).stats.turns
+    assert.equal(turns, 3, 'the first chat (2) and the new user message; no reply')
+  } finally {
+    await t.close()
+  }
+})
+
+test('proxy: answers are asked uncompressed; a server that compresses anyway gets its encoding passed on and nothing kept', async () => {
+  const { gzipSync } = await import('node:zlib')
+  const t = await proxied((req, res) => {
+    const body = req.url === '/v1/models' ? { data: [{ id: 'm' }] }
+      : { choices: [{ index: 0, message: { role: 'assistant', content: 'A compressed reply.' }, finish_reason: 'stop' }] }
+    res.writeHead(200, { 'content-type': 'application/json', 'content-encoding': 'gzip' })
+    res.end(gzipSync(JSON.stringify(body)))
+  })
+  try {
+    const r = await t.chat({ messages: [{ role: 'user', content: 'Hello there.' }] })
+    assert.equal(r.status, 200)
+    assert.equal((await r.json()).choices[0].message.content, 'A compressed reply.', 'the client can read it')
+    assert.equal(t.seen.at(-1).headers['accept-encoding'], 'identity')
+    const models = await fetch(`http://127.0.0.1:${t.s.proxyPort}/v1/models`, { headers: { authorization: 'Bearer tok' } })
+    assert.deepEqual(await models.json(), { data: [{ id: 'm' }] })
+    assert.equal(t.seen.at(-1).headers['accept-encoding'], 'identity')
+    await new Promise(r => setTimeout(r, 100))
+    assert.equal((await t.health()).stats.turns, 1, 'the user message; the compressed reply was not read as text')
+  } finally {
+    await t.close()
+  }
+})
+
+test('proxy: a body that is null, a list, or has messages that are not objects is forwarded, not a 500', async () => {
+  const t = await proxied((req, res, raw) => {
+    let b
+    try { b = JSON.parse(raw) } catch { return json(res, { error: { message: 'bad json' } }, 400) }
+    if (!b || typeof b !== 'object' || Array.isArray(b) || !Array.isArray(b.messages)) return json(res, { error: { message: 'messages required' } }, 400)
+    json(res, { choices: [{ index: 0, message: { role: 'assistant', content: `got ${b.messages.length}` }, finish_reason: 'stop' }] })
+  })
+  try {
+    for (const body of ['null', '[1, 2]', '42']) {
+      const r = await t.chat(body)
+      assert.equal(r.status, 400, body)
+      assert.match((await r.json()).error.message, /messages required/, 'the model server\'s own answer')
+    }
+    const r = await t.chat({ messages: [null, 7, { role: 'user', content: 'Hi, I am Aki.' }] })
+    assert.equal(r.status, 200)
+    assert.equal((await r.json()).choices[0].message.content, 'got 3')
+    const tool = await t.chat({ messages: [null, { role: 'tool', content: 'x' }] })
+    assert.equal(tool.status, 200)
+    await new Promise(r => setTimeout(r, 100))
+    assert.equal((await t.health()).stats.turns, 2, 'the user message and its reply')
+  } finally {
+    await t.close()
+  }
+})

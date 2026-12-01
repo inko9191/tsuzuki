@@ -15,8 +15,10 @@ from __future__ import annotations
 
 import base64
 import hmac
+import ipaddress
 import json
 import os
+import socket
 import threading
 import time
 from concurrent.futures import TimeoutError as FutureTimeout
@@ -25,7 +27,7 @@ from http import HTTPStatus
 from typing import Optional
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from .batcher import Batcher
+from .batcher import Batcher, QueueFull, Stopped
 from .metrics import Clock, RequestStats, footprint
 from .tokenizer import PromptTokenizer
 
@@ -92,6 +94,10 @@ class Service:
         return task, dims
 
     def parse(self, body: dict) -> tuple[list[str], str | None, str, int, str]:
+        # An explicit null is the same as leaving the field out (clients write {"dimensions": null}, {"task": null}).
+        def given(key: str) -> object:
+            return body.get(key)
+
         raw = body.get("input")
         if isinstance(raw, str):
             texts = [raw]
@@ -105,16 +111,20 @@ class Service:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"At most {self.settings.max_inputs} inputs per request "
                            f"(got {len(texts)})", "too_many_inputs", "input")
         alias_task, alias_dims = self.resolve_model(body.get("model"))
-        if "prompt" in body and ("task" in body or "prompt_name" in body):
+        if given("prompt") is not None and (given("task") is not None or given("prompt_name") is not None):
             raise ApiError(HTTPStatus.BAD_REQUEST, "Give either prompt or task, not both", "conflicting_parameters", "prompt")
         tokenizer = self.tokenizer
         assert tokenizer is not None
-        if "prompt" in body:
+        if given("prompt") is not None:
             if not isinstance(body["prompt"], str):
                 raise ApiError(HTTPStatus.BAD_REQUEST, "prompt must be a string", "invalid_type", "prompt")
             prompt, task_label = body["prompt"], "custom"
         else:
-            task = body.get("task", body.get("prompt_name", alias_task))
+            task = given("task")
+            if task is None:
+                task = given("prompt_name")
+            if task is None:
+                task = alias_task
             if task is None:
                 task = self.settings.default_task
             if task is not None and not isinstance(task, str):
@@ -125,11 +135,15 @@ class Service:
                 raise ApiError(HTTPStatus.BAD_REQUEST, f"Unknown task '{task}'; valid: none, default, "
                                + ", ".join(tokenizer.task_names()), "unknown_task", "task") from None
             task_label = task or "none"
-        dims = body.get("dimensions", alias_dims if alias_dims is not None else self.settings.default_dimensions)
+        dims = given("dimensions")
+        if dims is None:
+            dims = alias_dims if alias_dims is not None else self.settings.default_dimensions
         if not isinstance(dims, int) or isinstance(dims, bool) or dims not in ALLOWED_DIMENSIONS:
             raise ApiError(HTTPStatus.BAD_REQUEST, f"dimensions must be one of {list(ALLOWED_DIMENSIONS)}",
                            "invalid_dimensions", "dimensions")
-        encoding = body.get("encoding_format", "float")
+        encoding = given("encoding_format")
+        if encoding is None:
+            encoding = "float"
         if encoding not in ("float", "base64"):
             raise ApiError(HTTPStatus.BAD_REQUEST, "encoding_format must be float or base64", "invalid_encoding_format", "encoding_format")
         return texts, prompt, task_label, dims, encoding
@@ -146,15 +160,24 @@ class Service:
         texts, prompt, task, dims, encoding = self.parse(body)
         sequences = self.tokenizer.encode(texts, prompt)
         for index, sequence in enumerate(sequences):
+            if not sequence:  # nothing to pool: the engine refuses an empty row (500 before)
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"Input {index} has no tokens", "empty_input", "input")
             if len(sequence) > self.settings.max_tokens:
                 raise ApiError(HTTPStatus.BAD_REQUEST,
                                f"Input {index} has {len(sequence)} tokens including the task prompt and BOS/EOS; "
                                f"the maximum is {self.settings.max_tokens}. Shorten or split the input.",
                                "context_length_exceeded", "input")
-        job = self.batcher.submit(sequences, dims)
+        try:
+            job = self.batcher.submit(sequences, dims)
+        except QueueFull as error:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, str(error), "queue_full", kind="server_error") from None
+        except Stopped:
+            raise ApiError(HTTPStatus.SERVICE_UNAVAILABLE, "Server is stopping", "not_ready", kind="server_error") from None
         try:
             vectors = job.future.result(timeout=self.settings.request_timeout)
         except FutureTimeout:
+            # Nobody waits for it any more: a job still queued is dropped instead of computed for nothing.
+            job.future.cancel()
             raise ApiError(HTTPStatus.GATEWAY_TIMEOUT, f"Request did not finish within {self.settings.request_timeout}s",
                            "timeout", kind="server_error") from None
         tokens = sum(map(len, sequences))
@@ -203,13 +226,22 @@ def make_handler(service: Service):
         def log_message(self, *_args):  # request logging is the caller's choice; stats cover volume
             pass
 
-        def _send(self, status: HTTPStatus, body: dict) -> None:
+        def _send(self, status: HTTPStatus, body: dict, close: bool = False) -> None:
+            """One JSON answer. ``close``: the request body was not read (or not all of it), so the connection cannot carry
+            another request: what is left of the body would be read as the next request (HTTP/1.1 keep-alive)."""
             payload = json.dumps(body, separators=(",", ":")).encode()
-            self.send_response(status)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(payload)))
-            self.end_headers()
-            self.wfile.write(payload)
+            if close:
+                self.close_connection = True
+            try:
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(payload)))
+                if close:
+                    self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(payload)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True  # the client is gone: nothing to answer, nothing to count as an error
 
         # A web page in the user's browser must not use this server: browsers send Origin on cross-site requests, a
         # DNS-rebinding page arrives with a foreign Host, and a no-preflight POST cannot be application/json.
@@ -219,8 +251,15 @@ def make_handler(service: Service):
             if self.headers.get("Origin") is not None:
                 return ApiError(HTTPStatus.FORBIDDEN, "browser requests are not accepted", "forbidden")
             host, port = self.server.server_address[:2]
-            if str(host) in ("127.0.0.1", "::1", "localhost"):
-                allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}"}
+            host = str(host)
+            try:
+                loopback = ipaddress.ip_address(host).is_loopback
+            except ValueError:
+                loopback = host == "localhost"
+            if loopback:
+                # Any loopback address the server is bound to (127.0.0.2 too), as the client names it.
+                allowed = {f"127.0.0.1:{port}", f"localhost:{port}", f"[::1]:{port}",
+                           f"[{host}]:{port}" if ":" in host else f"{host}:{port}"}
                 if str(self.headers.get("Host", "")).lower() not in allowed:
                     return ApiError(HTTPStatus.FORBIDDEN, "unexpected Host header", "forbidden")
             if post and not str(self.headers.get("Content-Type", "")).lower().startswith("application/json"):
@@ -236,22 +275,54 @@ def make_handler(service: Service):
 
         def do_GET(self):
             path = self.path.split("?", 1)[0]
-            refused = self._refused(post=False)
-            if refused:
-                self._send(refused.status, refused.body())
-            elif path == "/health":
-                self._send(*service.health())
-            elif not self._authorized():
-                self._send(HTTPStatus.UNAUTHORIZED, ApiError(HTTPStatus.UNAUTHORIZED, "Invalid API key", "invalid_api_key").body())
-            elif path == "/v1/models":
-                self._send(HTTPStatus.OK, service.models())
-            elif path == "/stats":
-                self._send(HTTPStatus.OK, service.snapshot())
-            else:
-                self._send(HTTPStatus.NOT_FOUND, ApiError(HTTPStatus.NOT_FOUND, f"Unknown path {path}", "not_found").body())
+            try:
+                refused = self._refused(post=False)
+                if refused:
+                    self._send(refused.status, refused.body())
+                elif path == "/health":
+                    self._send(*service.health())
+                elif not self._authorized():
+                    self._send(HTTPStatus.UNAUTHORIZED, ApiError(HTTPStatus.UNAUTHORIZED, "Invalid API key", "invalid_api_key").body())
+                elif path == "/v1/models":
+                    self._send(HTTPStatus.OK, service.models())
+                elif path == "/stats":
+                    self._send(HTTPStatus.OK, service.snapshot())
+                else:
+                    self._send(HTTPStatus.NOT_FOUND, ApiError(HTTPStatus.NOT_FOUND, f"Unknown path {path}", "not_found").body())
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True
+            except Exception as error:  # a failing /stats (e.g. the footprint call) answers 500 instead of dropping the connection
+                service.stats.error()
+                self._send(HTTPStatus.INTERNAL_SERVER_ERROR,
+                           ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{type(error).__name__}: {error}",
+                                    "internal_error", kind="server_error").body())
+
+        def _read_body(self) -> dict:
+            if self.headers.get("Transfer-Encoding") is not None:
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Transfer-Encoding is not supported; send Content-Length", "invalid_body")
+            raw = self.headers.get("Content-Length")
+            try:
+                length = int(raw) if raw is not None and raw.strip().isdigit() else -1
+            except ValueError:
+                length = -1
+            if raw is None or length <= 0 or length > MAX_BODY_BYTES:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"Body must be 1..{MAX_BODY_BYTES} bytes of JSON with a valid "
+                               "Content-Length", "invalid_body")
+            data = self.rfile.read(length)
+            if len(data) != length:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"The body ended after {len(data)} of {length} bytes", "invalid_body")
+            self._body_read = True
+            try:
+                body = json.loads(data)
+            except (json.JSONDecodeError, UnicodeDecodeError) as error:
+                raise ApiError(HTTPStatus.BAD_REQUEST, f"Invalid JSON: {error}", "invalid_json") from None
+            if not isinstance(body, dict):
+                raise ApiError(HTTPStatus.BAD_REQUEST, "Body must be a JSON object", "invalid_body")
+            return body
 
         def do_POST(self):
             path = self.path.split("?", 1)[0]
+            self._body_read = False
             try:
                 refused = self._refused(post=True)
                 if refused:
@@ -260,24 +331,19 @@ def make_handler(service: Service):
                     raise ApiError(HTTPStatus.UNAUTHORIZED, "Invalid API key", "invalid_api_key")
                 if path not in ("/v1/embeddings", "/embeddings"):
                     raise ApiError(HTTPStatus.NOT_FOUND, f"Unknown path {path}", "not_found")
-                length = int(self.headers.get("Content-Length") or 0)
-                if length <= 0 or length > MAX_BODY_BYTES:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, f"Body must be 1..{MAX_BODY_BYTES} bytes of JSON", "invalid_body")
-                try:
-                    body = json.loads(self.rfile.read(length))
-                except json.JSONDecodeError as error:
-                    raise ApiError(HTTPStatus.BAD_REQUEST, f"Invalid JSON: {error}", "invalid_json") from None
-                if not isinstance(body, dict):
-                    raise ApiError(HTTPStatus.BAD_REQUEST, "Body must be a JSON object", "invalid_body")
+                body = self._read_body()
                 self._send(HTTPStatus.OK, service.embed(body))
             except ApiError as error:
                 service.stats.error()
-                self._send(error.status, error.body())
+                # An answer given before the body was read closes the connection (see _send).
+                self._send(error.status, error.body(), close=not self._body_read)
+            except (BrokenPipeError, ConnectionResetError):
+                self.close_connection = True  # the client went away: not a server error, and nothing to send
             except Exception as error:  # engine or encoding failure: report, keep serving
                 service.stats.error()
                 self._send(HTTPStatus.INTERNAL_SERVER_ERROR,
                            ApiError(HTTPStatus.INTERNAL_SERVER_ERROR, f"{type(error).__name__}: {error}",
-                                    "internal_error", kind="server_error").body())
+                                    "internal_error", kind="server_error").body(), close=not self._body_read)
 
     return Handler
 
@@ -291,8 +357,20 @@ class Server(ThreadingHTTPServer):
     request_queue_size = 128
 
 
+class Server6(Server):
+    """Server on an IPv6 address (``::1``): the stdlib server is IPv4-only and failed to bind there."""
+    address_family = socket.AF_INET6
+
+
+def server_class(host: str) -> type[Server]:
+    try:
+        return Server6 if ipaddress.ip_address(host).version == 6 else Server
+    except ValueError:
+        return Server  # a host name (localhost) resolves to IPv4
+
+
 def serve(host: str, port: int, service: Service) -> tuple[Server, threading.Thread]:
-    server = Server((host, port), make_handler(service))
+    server = server_class(host)((host, port), make_handler(service))
     thread = threading.Thread(target=server.serve_forever, name="egemma-http", daemon=True)
     thread.start()
     return server, thread

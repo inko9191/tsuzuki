@@ -226,11 +226,14 @@ export function distinct(order: readonly number[], units: readonly Unit[], limit
   return out
 }
 
-/** Passages for the reranker: each candidate's turns in conversation order, numbered from 1. */
+/**
+ * Passages for the reranker: each candidate's turns in conversation order, numbered from 1. A turn missing from `turns`
+ * (forgotten while the query was ranked) is left out of its passage; the numbering stays.
+ */
 export function rerankMessages(question: string, order: readonly number[], units: readonly Unit[], turns: readonly Turn[]): ChatMessage[] {
   const index = new Map(turns.map((t, n) => [t.id, n] as const))
   const lines = order.slice(0, RERANK_CANDIDATES).map((i, k) => {
-    const ids = [...units[i]!.turns].sort((a, b) => index.get(a)! - index.get(b)!)
+    const ids = units[i]!.turns.filter(id => index.has(id)).sort((a, b) => index.get(a)! - index.get(b)!)
     return `[${k + 1}] ${ids.map(id => turns[index.get(id)!]!.text).join('\n')}`
   })
   return [{ role: 'system', content: SYSTEM }, { role: 'user', content: PROMPTS.rerank.user(question, lines.join('\n\n')) }]
@@ -301,7 +304,16 @@ export function sessionOrder(turns: readonly Turn[]): string[] {
  * (The evaluations rendered message text unchanged; single-line messages still are.)
  */
 export function excerpt(text: string): string {
-  return text.replace(/<(\/?)(memory)/gi, '‹$1$2').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\n/g, '\n    ')
+  // `</ memory>` and `< memory>` too: whitespace inside the tag does not make it harmless to every reader.
+  return text.replace(/<(\s*\/?\s*)(memory)/gi, '‹$1$2').replace(/\r\n?|[\u2028\u2029]/g, '\n').replace(/\n/g, '\n    ')
+}
+
+/**
+ * A message id as it appears in `[id]`: one line, and unable to open or close the block (an id comes from the client or
+ * an imported export, so it may hold anything).
+ */
+export function excerptId(id: string): string {
+  return id.replace(/[\x00-\x1f\x7f\u2028\u2029]/g, ' ').replace(/<(\s*\/?\s*)(memory)/gi, '‹$1$2')
 }
 
 /** Date-ordered rendering (U1 S/T/V): a Date line opens every session block; notes follow their message. */
@@ -315,7 +327,7 @@ export function renderDated(turns: readonly Turn[], notes?: ReadonlyMap<string, 
       lines.push(`Date: ${t.date || 'unknown'}`)
       current = t.session
     }
-    lines.push(`[${t.id}] ${excerpt(t.text)}`)
+    lines.push(`[${excerptId(t.id)}] ${excerpt(t.text)}`)
     for (const n of notes?.get(t.id) ?? []) lines.push(`  ${excerpt(n)}`)
   }
   return lines.join('\n')
@@ -459,10 +471,17 @@ function pyStr(value: unknown): string {
   return typeof value === 'string' ? value : JSON.stringify(value)
 }
 
-/** Each outdated fact -> its newest replacements, following chains to facts that are not outdated. */
+/**
+ * Each outdated fact -> its newest replacements, following chains to facts that are not outdated. A link to a fact
+ * missing from `facts` (its segment not extracted yet, or deleted) is not followed to it.
+ */
 export function replacements(links: ReadonlyArray<{ old: string, new: string }>, facts: ReadonlyMap<string, FactRow>): Map<string, string[]> {
   const next = new Map<string, string[]>()
-  for (const l of links) next.set(l.old, [...(next.get(l.old) ?? []), l.new])
+  for (const l of links) {
+    const list = next.get(l.old)
+    if (list) list.push(l.new)  // not a copy per link: many links from one fact were quadratic
+    else next.set(l.old, [l.new])
+  }
   const result = new Map<string, string[]>()
   for (const old of next.keys()) {
     const frontier = [...next.get(old)!], seen = new Set([old]), final: string[] = []
@@ -471,7 +490,7 @@ export function replacements(links: ReadonlyArray<{ old: string, new: string }>,
       if (seen.has(k)) continue
       seen.add(k)
       if (next.has(k)) frontier.push(...next.get(k)!)
-      else final.push(k)
+      else if (facts.has(k)) final.push(k)
     }
     const newest = unique(final).sort((a, b) => (facts.get(b)!.rank - facts.get(a)!.rank) || (a < b ? -1 : a > b ? 1 : 0)).slice(0, MAX_NOTES)
     if (newest.length) result.set(old, newest)
@@ -479,17 +498,39 @@ export function replacements(links: ReadonlyArray<{ old: string, new: string }>,
   return result
 }
 
-/** Rank order with each outdated message followed by the messages of its replacements, plus notes. */
-export function versioned(rawIds: readonly string[], table: readonly FactRow[],
-  links: ReadonlyArray<{ old: string, new: string }>): { order: string[], notes: Map<string, string[]> } {
+/** What `versioned` needs from the facts and links, built once and kept while they do not change. */
+export interface VersionIndex {
+  facts: ReadonlyMap<string, FactRow>
+  newer: ReadonlyMap<string, readonly string[]>
+  byTurn: ReadonlyMap<string, readonly string[]>
+}
+
+export function versionIndex(table: readonly FactRow[], links: ReadonlyArray<{ old: string, new: string }>): VersionIndex {
   const facts = new Map(table.map(f => [f.key, f] as const))
   const newer = replacements(links, facts)
   const byTurn = new Map<string, string[]>()
-  for (const f of table) for (const t of f.turns) byTurn.set(t, [...(byTurn.get(t) ?? []), f.key])
+  for (const f of table) {
+    for (const t of f.turns) {
+      const list = byTurn.get(t)
+      if (list) list.push(f.key)
+      else byTurn.set(t, [f.key])
+    }
+  }
+  return { facts, newer, byTurn }
+}
+
+/** Rank order with each outdated message followed by the messages of its replacements, plus notes. */
+export function versioned(rawIds: readonly string[], table: readonly FactRow[],
+  links: ReadonlyArray<{ old: string, new: string }>): { order: string[], notes: Map<string, string[]> } {
+  return versionedWith(rawIds, versionIndex(table, links))
+}
+
+/** `versioned` with its index built beforehand. */
+export function versionedWith(rawIds: readonly string[], { facts, newer, byTurn }: VersionIndex): { order: string[], notes: Map<string, string[]> } {
   const notes = new Map<string, string[]>(), order: string[] = [], emitted = new Set<string>()
   for (const id of rawIds) {
     if (!emitted.has(id)) { order.push(id); emitted.add(id) }
-    const repl = unique((byTurn.get(id) ?? []).flatMap(k => newer.get(k) ?? []))
+    const repl = unique((byTurn.get(id) ?? []).flatMap(k => newer.get(k) ?? [])).filter(r => facts.has(r))
     if (!repl.length) continue
     notes.set(id, repl.map(r => `Later update (${facts.get(r)!.date}): ${facts.get(r)!.text}`))
     for (const r of repl) for (const t of facts.get(r)!.turns) if (!emitted.has(t)) { order.push(t); emitted.add(t) }

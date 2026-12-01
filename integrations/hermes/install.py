@@ -180,12 +180,13 @@ def plan(name: str, root: Path, *, allow_remote_chat: bool = False, no_chat: boo
         hint = "" if root.exists() else f" ({root} does not exist: pass the Hermes home with --home)"
         raise SystemExit(f"{name}: {config_path} not found{hint}. Create the profile in Hermes first "
                          "(start Hermes with it once), then run this again.")
-    text = config_path.read_text(encoding="utf-8")
-    config = read_config(config_path)
+    # As written, line endings included (a config.yaml edited on Windows has CRLF): written back the same way.
+    text = config_path.read_bytes().decode("utf-8")
+    config = read_config_text(text)
     provider = str(_memory_block(config).get("provider") or "")
     if provider and provider != "tsuzuki":
         raise SystemExit(f"{name}: memory.provider is already {provider!r}; change it by hand if you want tsuzuki")
-    if "memory" in config and provider != "tsuzuki" and not re.search(r"^memory:[ \t]*(#.*)?$", text, re.M):
+    if "memory" in config and provider != "tsuzuki" and not re.search(r"^memory:[ \t]*(#.*)?\r?$", text, re.M):
         raise SystemExit(f"{name}: the memory: block of {config_path} is not in block style; add "
                          "'provider: tsuzuki' to it by hand")
     model = config.get("model") if isinstance(config.get("model"), dict) else {}
@@ -202,7 +203,14 @@ def plan(name: str, root: Path, *, allow_remote_chat: bool = False, no_chat: boo
 def with_provider(text: str, settings: dict[str, str]) -> str:
     """config.yaml text with ``memory.provider: tsuzuki`` and the provider's settings, written at the memory
     block's own indentation. An existing ``provider:`` line (Hermes writes ``provider: ''``) is replaced, not
-    shadowed by a second key."""
+    shadowed by a second key. Text with CRLF line endings stays CRLF (before, ``memory:\\r`` was not found, and a
+    second ``memory:`` block was added)."""
+    if "\r\n" in text:
+        return _with_provider(text.replace("\r\n", "\n"), settings).replace("\n", "\r\n")
+    return _with_provider(text, settings)
+
+
+def _with_provider(text: str, settings: dict[str, str]) -> str:
     lines = text.splitlines(keepends=True)
     start = next((i for i, l in enumerate(lines) if re.match(r"^memory:[ \t]*(#.*)?$", l.rstrip("\n"))), None)
     if start is None:
@@ -245,7 +253,8 @@ def write_atomic(path: Path, text: str, mode: Optional[int] = None) -> None:
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode if mode is not None else (path.stat().st_mode & 0o777 if path.exists() else 0o600))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
+        # newline="": the text's own line endings, as read (Windows would turn every \n of CRLF text into \r\r\n).
+        with os.fdopen(fd, "w", encoding="utf-8", newline="") as f:
             f.write(text)
         os.replace(tmp, path)
     finally:
@@ -346,6 +355,11 @@ def main(argv: Optional[list[str]] = None) -> int:
         raise SystemExit(f"--embedding-url {args.embedding_url} is not on this machine: stored messages would be sent there")
     if not SERVER_JS.is_file():
         raise SystemExit(f"build the sidecar first (README step 1): {SERVER_JS} is missing")
+    # Checked once, before any profile is changed: before, the first profile had its plugin and config.yaml written
+    # when the check stopped the run at it.
+    if args.embedding == "engine" and (missing := engine_missing(REPO)):
+        raise SystemExit(f"--embedding engine: this repository's engine is not built (missing: {', '.join(missing)}); "
+                         "nothing was changed")
     root = args.home.expanduser().resolve()
     plans = [plan(name, root, allow_remote_chat=args.allow_remote_chat, no_chat=args.no_chat) for name in args.profiles]
     for p in plans:

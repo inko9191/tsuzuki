@@ -67,3 +67,51 @@ test('redaction stays linear on long adversarial input (2026-10-25 review)', () 
     assert.ok(performance.now() - t0 < 500, `took ${(performance.now() - t0).toFixed(0)} ms`)
   }
 })
+
+test('2026-12 audit: URLs without a user name, any case of Bearer/Basic, PGP keys, quoted and bracketed values, passcode', () => {
+  for (const [input, expected, kind] of [
+    ['redis://:s3cretPass@cache.local:6379/0', 'redis://:[REDACTED:URL_CREDENTIALS]@cache.local:6379/0', 'URL_CREDENTIALS'],
+    ['authorization: bearer abcdefghijklmnopqrstuvwx.yz', 'authorization: bearer [REDACTED:BEARER]', 'BEARER'],
+    ['AUTHORIZATION: BEARER AbCdEfGhIjKlMnOpQrStUvWx', 'AUTHORIZATION: BEARER [REDACTED:BEARER]', 'BEARER'],
+    ['authorization: basic dXNlcjpwYXNzd29yZDEyMw==', 'authorization: basic [REDACTED:BASIC_AUTH]', 'BASIC_AUTH'],
+    ['-----BEGIN PGP PRIVATE KEY BLOCK-----\n\nlQOYBF0abc\n=XyZ1\n-----END PGP PRIVATE KEY BLOCK-----', '[REDACTED:PRIVATE_KEY]', 'PRIVATE_KEY'],
+    ['password: "correct horse battery staple"', 'password: "[REDACTED:SECRET_VALUE]"', 'SECRET_VALUE'],
+    ["secret = 'two words here'", "secret = '[REDACTED:SECRET_VALUE]'", 'SECRET_VALUE'],
+    ['{"password": "my long pass phrase"}', '{"password": "[REDACTED:SECRET_VALUE]"}', 'SECRET_VALUE'],
+    ['my password is "open sesame 42"', 'my password is "[REDACTED:SECRET_VALUE]"', 'SECRET_VALUE'],
+    ['passcode: 482913', 'passcode: [REDACTED:SECRET_VALUE]', 'SECRET_VALUE'],
+    ['door passcode=7781', 'door passcode=[REDACTED:SECRET_VALUE]', 'SECRET_VALUE'],
+    ['パスワード：「ひらけ ごま 42」です', 'パスワード：「[REDACTED:SECRET_VALUE]」です', 'SECRET_VALUE'],
+    ['パスワードは「abc def」', 'パスワードは「[REDACTED:SECRET_VALUE]」', 'SECRET_VALUE'],
+  ]) {
+    const r = redact(input)
+    assert.equal(r.text, expected, input)
+    assert.equal(r.found[kind], 1, `${input}: counted once`)
+  }
+  // Ordinary words after "basic" / "bearer" in another case stay.
+  for (const text of ['I have a basic internationalization question.', 'the bearer securitieslegislationact applies'])
+    assert.equal(redact(text).text, text, text)
+})
+
+test('2026-12 audit: a value already redacted by an earlier rule is not redacted or counted again', () => {
+  for (const [input, expected, found] of [
+    ['api_key=sk-proj-abcdefghijklmnopqrstuvwxyz123456', 'api_key=[REDACTED:OPENAI_KEY]', { OPENAI_KEY: 1 }],
+    ['OPENAI_API_KEY="sk-proj-abcdefghijklmnopqrstuvwxyz123456"', 'OPENAI_API_KEY="[REDACTED:OPENAI_KEY]"', { OPENAI_KEY: 1 }],
+    ['https://u:sk-proj-abcdefghijklmnopqrstuvwxyz123456@host/x', 'https://u:[REDACTED:OPENAI_KEY]@host/x', { OPENAI_KEY: 1 }],
+    ['token: ghp_abcdefghijklmnopqrstuvwxyz0123456789', 'token: [REDACTED:GITHUB_TOKEN]', { GITHUB_TOKEN: 1 }],
+  ]) {
+    const r = redact(input)
+    assert.equal(r.text, expected, input)
+    assert.deepEqual(r.found, found, input)
+    assert.deepEqual(redact(r.text).found, {}, 'redacting the result again finds nothing')
+  }
+})
+
+test('2026-12 audit: the quoted-value rules stay linear on long adversarial input', () => {
+  for (const text of ['password: "' + 'a'.repeat(200_000), 'パスワード：「' + 'あ'.repeat(100_000), 'password is ' + ' '.repeat(120_000) + '"',
+    ('token = "' + 'x'.repeat(150)).repeat(2000)]) {
+    const t0 = performance.now()
+    redact(text)
+    assert.ok(performance.now() - t0 < 500, `took ${(performance.now() - t0).toFixed(0)} ms`)
+  }
+})

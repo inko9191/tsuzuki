@@ -49,12 +49,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--max-batch-tokens", type=int, default=32768, help="padded tokens per engine call")
     ap.add_argument("--max-batch-rows", type=int, default=256)
     ap.add_argument("--batch-wait-ms", type=float, default=2.0)
+    ap.add_argument("--max-queue", type=int, default=1024, help="requests waiting for the engine before new ones get 503")
     ap.add_argument("--request-timeout", type=float, default=300.0)
     ap.add_argument("--load-wait", type=float, default=15.0,
                     help="seconds an embeddings request is held while the engine loads (then 503)")
     ap.add_argument("--api-key", default=env("EGEMMA_API_KEY"))
     args = ap.parse_args(argv)
-    if args.max_tokens < 2 or args.max_inputs < 1 or args.max_batch_tokens < 1 or args.max_batch_rows < 1:
+    if args.max_tokens < 2 or args.max_inputs < 1 or args.max_batch_tokens < 1 or args.max_batch_rows < 1 or args.max_queue < 1:
         ap.error("limits must be positive (max-tokens >= 2)")
     try:
         loopback = ipaddress.ip_address(args.host).is_loopback
@@ -115,8 +116,9 @@ def main(argv: list[str] | None = None) -> int:
                                                          "metal4_family")}
         CLOCK.mark("engine")
         service.batcher = Batcher(engine, tokenizer.pad_id, service.stats, ALLOWED_DIMENSIONS[0],
-                                  args.max_batch_tokens, args.max_batch_rows, args.batch_wait_ms)
-        ids = tokenizer.encode(["warmup"], tokenizer.prompt_for("query"))
+                                  args.max_batch_tokens, args.max_batch_rows, args.batch_wait_ms, args.max_queue)
+        # The prompt requests get by default: a model without a "query" prompt failed its warmup (and its start).
+        ids = tokenizer.encode(["warmup"], tokenizer.prompt_for(args.default_task))
         service.batcher.submit(ids, ALLOWED_DIMENSIONS[0]).future.result(timeout=120)
         CLOCK.mark("ready")
         service.set_state("ready")
@@ -125,6 +127,7 @@ def main(argv: list[str] | None = None) -> int:
         emit({"event": "failed", "stage": "load", "error": service.failure})
         print(f"egemma-server: startup failed: {service.failure}", file=sys.stderr)
         server.shutdown()
+        server.server_close()
         return 1
     emit({"event": "ready", "host": args.host, "port": server.server_address[1], "pid": os.getpid(),
           "model": args.model_name, "engine": service.engine_info, "cold_start": CLOCK.report()})
@@ -133,6 +136,7 @@ def main(argv: list[str] | None = None) -> int:
     server.shutdown()
     service.batcher.stop()
     thread.join(timeout=5)
+    server.server_close()
     return 0
 
 

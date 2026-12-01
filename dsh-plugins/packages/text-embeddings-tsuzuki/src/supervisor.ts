@@ -47,6 +47,7 @@ export class DaemonSupervisor {
   private settleReady!: (error?: Error) => void
   private healthTimer: NodeJS.Timeout | undefined
   private restartTimer: NodeJS.Timeout | undefined
+  private startupTimer: NodeJS.Timeout | undefined
   private healthMisses = 0
   private generation = 0
 
@@ -82,11 +83,19 @@ export class DaemonSupervisor {
   async waitReady(timeoutMs: number, signal?: AbortSignal): Promise<void> {
     if (this.status === 'ready') return
     if (this.status === 'failed') throw new Error(this.lastError ?? 'egemma-server failed')
+    // An abort that happened already sends no event: without this the wait went on until the daemon was ready.
+    if (signal?.aborted) throw new Error('aborted')
     const timeout = AbortSignal.timeout(timeoutMs)
     const abort = signal ? AbortSignal.any([signal, timeout]) : timeout
-    await Promise.race([this.ready, new Promise<never>((_, reject) => {
-      abort.addEventListener('abort', () => reject(new Error(signal?.aborted ? 'aborted' : `not ready within ${timeoutMs} ms`)), { once: true })
-    })])
+    let stop: (() => void) | undefined
+    try {
+      await Promise.race([this.ready, new Promise<never>((_, reject) => {
+        stop = () => reject(new Error(signal?.aborted ? 'aborted' : `not ready within ${timeoutMs} ms`))
+        abort.addEventListener('abort', stop, { once: true })
+      })])
+    } finally {
+      if (stop) abort.removeEventListener('abort', stop)
+    }
   }
 
   /** Stop health checks and terminate the process; resolves when it has exited. */
@@ -94,6 +103,7 @@ export class DaemonSupervisor {
     this.stopping = true
     clearInterval(this.healthTimer)
     clearTimeout(this.restartTimer)
+    clearTimeout(this.startupTimer)  // a stopped daemon that was still starting must not be "timed out" (and keep Node up)
     const handle = this.handle
     if (handle) {
       handle.terminate()
@@ -117,8 +127,9 @@ export class DaemonSupervisor {
     }
     this.handle = handle
     let announced = false
-    const startup = setTimeout(() => {
-      if (!announced) {
+    clearTimeout(this.startupTimer)
+    const startup = this.startupTimer = setTimeout(() => {
+      if (!announced && !this.stopping) {
         this.lastError = `egemma-server did not report ready within ${this.spec.startupTimeoutMs} ms`
         handle.terminate()
       }
@@ -157,6 +168,7 @@ export class DaemonSupervisor {
   private onExit(generation: number, how: string): void {
     if (generation !== this.generation || this.stopping) return
     clearInterval(this.healthTimer)
+    this.healthTimer = undefined
     const wasReady = this.status === 'ready'
     this.lastError = `${this.lastError ? `${this.lastError}; ` : ''}${how}${this.stderrTail()}`
     const now = Date.now()
@@ -184,14 +196,25 @@ export class DaemonSupervisor {
 
   private watchHealth(generation: number): void {
     clearInterval(this.healthTimer)
-    this.healthTimer = setInterval(() => {
+    const timer = this.healthTimer = setInterval(() => {
+      // The process this watch was for is gone (restarted or stopped): this watch ends, its timer too.
+      if (generation !== this.generation || this.stopping) {
+        clearInterval(timer)
+        if (this.healthTimer === timer) this.healthTimer = undefined
+        return
+      }
       void (async () => {
         try {
           const response = await fetch(`${this.spec.origin}/health`, { signal: AbortSignal.timeout(this.spec.healthIntervalMs) })
+          await response.body?.cancel()  // an unread body keeps its connection
           if (!response.ok) throw new Error(`health ${response.status}`)
           this.healthMisses = 0
         } catch (error) {
-          if (generation !== this.generation || this.stopping) return
+          if (generation !== this.generation || this.stopping) {
+            clearInterval(timer)
+            if (this.healthTimer === timer) this.healthTimer = undefined
+            return
+          }
           if (++this.healthMisses >= this.spec.healthFailures) {
             this.lastError = `health check failed ${this.healthMisses} times: ${(error as Error).message}`
             this.logger.warn(`egemma-server unresponsive (${this.lastError}); terminating for restart`)

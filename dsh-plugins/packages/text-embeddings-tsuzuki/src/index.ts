@@ -149,6 +149,10 @@ export class TsuzukiTextEmbeddings extends TextEmbeddings {
   private readonly info: Omit<TextEmbeddingModelInfo, 'status' | 'lastError'>
   private supervisor: DaemonSupervisor | undefined
   private owning: Promise<void> | undefined
+  /** One takeover at a time: calls that fail together wait for the same one (before, each probed and logged). */
+  private takingOver: Promise<boolean> | undefined
+  /** Set when the plugin is unloaded: nothing is started after that (a takeover then left a daemon nobody stopped). */
+  private disposed = false
 
   /**
    * @param ctx - plugin context with the subprocess service.
@@ -186,7 +190,10 @@ export class TsuzukiTextEmbeddings extends TextEmbeddings {
       throw new Error(`text-embeddings-tsuzuki: ${this.launch.origin} is already in use by something other than an egemma-server ` +
         `serving ${this.config.modelName}; choose another port`)
     }
-    yield () => this.supervisor?.stop() ?? Promise.resolve()
+    yield () => {
+      this.disposed = true
+      return this.supervisor?.stop() ?? Promise.resolve()
+    }
     if (existing === 'egemma') {
       this.ctx.logger.info(`text-embeddings-tsuzuki: sharing the egemma-server already serving ${this.config.modelName} at ${this.launch.origin}`)
       return
@@ -195,6 +202,7 @@ export class TsuzukiTextEmbeddings extends TextEmbeddings {
   }
 
   private own(): Promise<void> {
+    if (this.disposed) return Promise.reject(new Error('the plugin was unloaded'))
     this.owning ??= (async () => {
       const supervisor = new DaemonSupervisor(this.ctx.subprocess, this.launch.supervisor, {
         info: m => this.ctx.logger.info(m), warn: m => this.ctx.logger.warn(m), error: m => this.ctx.logger.error(m),
@@ -206,11 +214,16 @@ export class TsuzukiTextEmbeddings extends TextEmbeddings {
   }
 
   /** A shared daemon stopped answering: start our own on the freed port (once), or report why not. */
-  private async takeOver(error: unknown): Promise<boolean> {
-    if (!this.config.autoStart || this.supervisor) return false
+  private takeOver(error: unknown): Promise<boolean> {
+    if (!this.config.autoStart || this.supervisor || this.disposed) return Promise.resolve(false)
+    this.takingOver ??= this.takeOverOnce(error).finally(() => { this.takingOver = undefined })
+    return this.takingOver
+  }
+
+  private async takeOverOnce(error: unknown): Promise<boolean> {
     const now = await this.probe()
     if (now === 'egemma') return true // it came back (or another tool restarted it)
-    if (now === 'other') return false
+    if (now === 'other' || this.disposed) return false  // unloaded while it was asked: start nothing
     this.ctx.logger.warn(`text-embeddings-tsuzuki: the shared egemma-server at ${this.launch.origin} went away (${(error as Error).message}); starting our own`)
     try {
       await this.own()

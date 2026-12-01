@@ -112,14 +112,17 @@ export class OpenAITextEmbeddings extends TextEmbeddings {
     let model = this.config.model
     for (let start = 0; start < spec.input.length; start += this.config.maxInputsPerCall) {
       const chunk = spec.input.slice(start, start + this.config.maxInputsPerCall).map(t => prefix + t)
+      // `dimensions` goes on the wire only with sendDimensions: servers that do not know the field refuse it (or ignore
+      // it), also at the native width, so without it the width is checked here.
       const response = await postOpenAIEmbeddings({
         baseUrl: this.config.baseUrl, apiKey: this.config.apiKey, model: this.config.model, input: chunk,
         timeoutMs: this.config.timeoutMs,
-        ...!native && this.config.sendDimensions ? { dimensions: spec.dimensions } : native ? { dimensions: this.config.dimensions } : {},
+        ...this.config.sendDimensions ? { dimensions: spec.dimensions } : {},
         ...spec.signal ? { signal: spec.signal } : {},
       })
-      if (!native && !this.config.sendDimensions && response.vectors[0]!.length !== this.config.dimensions) {
-        throw new TextEmbeddingError('provider', `expected ${this.config.dimensions}-dimensional vectors before truncation`)
+      if (!this.config.sendDimensions && response.vectors.some(v => v.length !== this.config.dimensions)) {
+        throw new TextEmbeddingError('provider', `expected ${this.config.dimensions}-dimensional vectors${native ? '' : ' before truncation'}, `
+          + `got ${response.vectors[0]?.length}`)
       }
       vectors.push(...(native || this.config.sendDimensions ? response.vectors : truncateNormalize(response.vectors, spec.dimensions)))
       promptTokens += response.promptTokens

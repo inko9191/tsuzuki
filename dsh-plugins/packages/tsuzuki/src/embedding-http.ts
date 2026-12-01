@@ -3,6 +3,7 @@
  * without `ctx.textEmbeddings`. EmbeddingGemma's task prompts are prepended client-side, as the evaluation did.
  */
 import type { Embedder } from './memory.ts'
+import { socketReset } from './llm.ts'
 
 export interface HttpEmbedderConfig {
   baseUrl: string
@@ -41,8 +42,18 @@ function tooLong(status: number, body: string): boolean {
 /** Halvings of one input before it is given up (as the dsh plugin's ServiceEmbedder: 1/16 of it at the end). */
 const MAX_HALVINGS = 4
 
+/** The endpoint answered with something that is not a usable vector (empty, NaN or infinite values, all zeros). */
+export class InvalidEmbeddingError extends Error {
+  override name = 'InvalidEmbeddingError'
+}
+
 export class HttpEmbedder implements Embedder {
-  constructor(private readonly config: HttpEmbedderConfig) {}
+  private readonly config: HttpEmbedderConfig
+
+  constructor(config: HttpEmbedderConfig) {
+    // A batch of 0 (or NaN) never advanced the loop in `embed`.
+    this.config = { ...config, batch: Math.max(1, Math.floor(Number(config.batch)) || 1) }
+  }
 
   model(): string {
     return `http:${this.config.baseUrl.replace(/\/+$/, '')}|${this.config.model}`
@@ -80,52 +91,84 @@ export class HttpEmbedder implements Embedder {
     }
   }
 
-  /** Errors name the URL: `fetch failed` alone does not say which server is missing. */
+  /**
+   * Errors name the URL: `fetch failed` alone does not say which server is missing. A request that hit a kept-alive
+   * connection the server had closed is sent once more (embedding has no side effects), as chat requests are.
+   */
   private async post(part: readonly string[], signal?: AbortSignal): Promise<Float32Array[]> {
     const url = this.config.baseUrl.replace(/\/+$/, '') + '/embeddings'
     const limit = AbortSignal.timeout(this.config.timeoutMs)
-    let response: Response
-    try {
-      response = await fetch(url, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json', ...(this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : {}) },
-        body: JSON.stringify({ model: this.config.model, input: part }),
-        signal: signal ? AbortSignal.any([signal, limit]) : limit,
-      })
-    } catch (error) {
-      if (signal?.aborted) throw error  // the caller's limit or shutdown: the caller says what that means
-      if (limit.aborted) throw new Error(`POST ${url}: no answer within ${this.config.timeoutMs} ms`, { cause: error })
+    const describeFailure = (error: unknown, what: string) => {
+      if (signal?.aborted) return error  // the caller's limit or shutdown: the caller says what that means
+      if (limit.aborted) return new Error(`POST ${url}: no answer within ${this.config.timeoutMs} ms`, { cause: error })
       const cause = (error as Error).cause as { code?: string, message?: string } | undefined
-      throw new Error(`POST ${url}: ${(error as Error).message}${cause ? ` (${cause.code ?? cause.message})` : ''}`, { cause: error })
+      return new Error(`POST ${url}: ${what}${(error as Error).message}${cause ? ` (${cause.code ?? cause.message})` : ''}`, { cause: error })
+    }
+    let response: Response
+    for (let attempt = 1; ; attempt++) {
+      try {
+        response = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(this.config.apiKey ? { authorization: `Bearer ${this.config.apiKey}` } : {}) },
+          body: JSON.stringify({ model: this.config.model, input: part }),
+          signal: signal ? AbortSignal.any([signal, limit]) : limit,
+        })
+        break
+      } catch (error) {
+        if (attempt === 1 && !signal?.aborted && !limit.aborted && socketReset(error)) continue
+        throw describeFailure(error, '')
+      }
     }
     if (!response.ok) {
-      const text = await response.text()
+      const text = await response.text().catch(() => '')
       const message = `POST ${url}: HTTP ${response.status} ${text.slice(0, 200)}`
       throw tooLong(response.status, text) ? new InputTooLongError(message) : new Error(message)
     }
-    const body = await response.json() as { data?: Array<{ index: number, embedding: number[] }> }
-    const data = [...(body.data ?? [])].sort((a, b) => a.index - b.index)
+    let body: { data?: unknown } | null
+    try {
+      body = await response.json() as { data?: unknown } | null
+    } catch (error) {
+      // The connection broke (or the limit ran out) while the answer was read; or the answer is not JSON.
+      if ((error as Error).name === 'SyntaxError') throw new Error(`POST ${url}: the answer is not JSON (${(error as Error).message})`)
+      throw describeFailure(error, 'the answer broke off: ')
+    }
+    const items = Array.isArray(body?.data) ? body.data as Array<{ index?: unknown, embedding?: unknown } | null> : []
+    const data = [...items].sort((a, b) => Number(a?.index) - Number(b?.index))
     if (data.length !== part.length) throw new Error(`POST ${url}: expected ${part.length} vectors, got ${data.length}`)
-    return data.map(d => normalize(d.embedding))
+    return data.map(d => normalize(d?.embedding, url))
   }
 }
 
-function normalize(values: readonly number[]): Float32Array {
+/**
+ * The unit vector of `values`. An empty vector, a non-finite value (NaN, Infinity) or a zero vector is refused: its
+ * cosine with anything is NaN or 0, and a NaN score sorted anywhere in the ranking (and slipped past the recall gate).
+ */
+export function normalize(values: unknown, url = 'the embedding endpoint'): Float32Array {
+  if (!Array.isArray(values) || !values.length) throw new InvalidEmbeddingError(`${url}: an empty or missing embedding`)
   let n = 0
-  for (const v of values) n += v * v
-  n = Math.sqrt(n) || 1
-  return Float32Array.from(values, v => v / n)
+  for (const v of values) {
+    if (typeof v !== 'number' || !Number.isFinite(v)) throw new InvalidEmbeddingError(`${url}: an embedding with a value that is not a finite number (${String(v)})`)
+    n += v * v
+  }
+  n = Math.sqrt(n)
+  if (!(n > 0) || !Number.isFinite(n)) throw new InvalidEmbeddingError(`${url}: an embedding of length ${n} (all zeros, or too large)`)
+  const out = Float32Array.from(values as number[], v => v / n)
+  if (!out.every(Number.isFinite)) throw new InvalidEmbeddingError(`${url}: an embedding that does not normalize`)
+  return out
 }
 
 /**
  * Ollama's model list (`GET /api/tags`), or null when the endpoint is not an Ollama server that answers (another
  * OpenAI-compatible server, or nothing listening).
  */
-export async function ollamaModels(baseUrl: string): Promise<string[] | null> {
+export async function ollamaModels(baseUrl: string, signal?: AbortSignal): Promise<string[] | null> {
   const root = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
   try {
-    const response = await fetch(root + '/api/tags', { signal: AbortSignal.timeout(5000) })
-    if (!response.ok) return null
+    const response = await fetch(root + '/api/tags', { signal: withTimeout(signal, 5000) })
+    if (!response.ok) {
+      await response.body?.cancel()
+      return null
+    }
     const body = await response.json() as { models?: Array<{ name?: unknown }> }
     return Array.isArray(body.models) ? body.models.map(m => String(m.name ?? '')) : null
   } catch {
@@ -133,18 +176,40 @@ export async function ollamaModels(baseUrl: string): Promise<string[] | null> {
   }
 }
 
-/** Ollama only: pull `model` when it is missing. Returns 'present' | 'pulled'; throws on failure. */
-export async function ensureOllamaModel(baseUrl: string, model: string, log: (message: string) => void): Promise<'present' | 'pulled'> {
+/**
+ * Ollama only: pull `model` when it is missing. Returns 'present' | 'pulled'; throws on failure. `signal` stops it
+ * (the sidecar closing must not wait for a download).
+ */
+export async function ensureOllamaModel(baseUrl: string, model: string, log: (message: string) => void,
+  signal?: AbortSignal): Promise<'present' | 'pulled'> {
   const root = baseUrl.replace(/\/+$/, '').replace(/\/v1$/, '')
-  const tags = await (await fetch(root + '/api/tags', { signal: AbortSignal.timeout(5000) })).json() as { models?: Array<{ name: string }> }
+  const listed = await fetch(root + '/api/tags', { signal: withTimeout(signal, 5000) })
+  if (!listed.ok) {
+    const text = await listed.text().catch(() => '')
+    throw new Error(`GET ${root}/api/tags: HTTP ${listed.status} ${text.slice(0, 200)}`)
+  }
+  const tags = await listed.json() as { models?: Array<{ name?: unknown }> } | null
   const want = model.includes(':') ? model : `${model}:latest`
-  if ((tags.models ?? []).some(m => m.name === want || m.name === model)) return 'present'
+  if ((Array.isArray(tags?.models) ? tags.models : []).some(m => m?.name === want || m?.name === model)) return 'present'
   log(`pulling ${model} with Ollama (one-time download)`)
   const response = await fetch(root + '/api/pull', { method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ model, stream: false }), signal: AbortSignal.timeout(60 * 60 * 1000) })
-  const body = await response.json() as { status?: string, error?: string }
-  if (!response.ok || body.status !== 'success') throw new Error(`ollama pull ${model}: ${body.error ?? response.status}`)
+    body: JSON.stringify({ model, stream: false }), signal: withTimeout(signal, 60 * 60 * 1000) })
+  const text = await response.text()
+  let body: { status?: string, error?: string } = {}
+  try {
+    body = JSON.parse(text) as { status?: string, error?: string } ?? {}
+  } catch {
+    // An error page or a proxy's answer, not Ollama's JSON: the status and the text say what went wrong.
+  }
+  if (!response.ok || body.status !== 'success') {
+    throw new Error(`ollama pull ${model}: ${body.error ?? `HTTP ${response.status} ${text.slice(0, 200)}`}`)
+  }
   return 'pulled'
+}
+
+function withTimeout(signal: AbortSignal | undefined, ms: number): AbortSignal {
+  const limit = AbortSignal.timeout(ms)
+  return signal ? AbortSignal.any([signal, limit]) : limit
 }
 
 /** License notices shown before a model is pulled for the user. */
